@@ -462,10 +462,7 @@ mod tests {
             return;
         };
         let dir = test_dir("exit3");
-        let script = write_script(
-            &dir,
-            "import sys\nsys.stderr.write('boom\\n')\nsys.exit(3)\n",
-        );
+        let script = write_script(&dir, "import sys\nsys.stderr.write('boomn')\nsys.exit(3)\n");
         let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
         assert!(!outcome.success);
         assert_eq!(outcome.exit_code, Some(3));
@@ -578,5 +575,132 @@ mod tests {
         assert!(last.stdout.contains("a = 4"), "stdout: {}", last.stdout);
 
         let _ = fs::remove_dir_all(&last.plot_dir);
+    }
+
+    // ---- Step 7: cross-engine non-finite calculus (gated on worksheet deps) ----
+
+    #[test]
+    fn scalar_nonfinite_deriv_fails_cleanly() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("SingularDeriv");
+        ws.regions = vec![
+            Region::Math(Expression::new("x", "0")),
+            Region::Math(Expression::new("d", "deriv(1/x, x)")),
+        ];
+        let dir = test_dir("nf_deriv");
+        let script = write_script(&dir, &generate_python(&ws));
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        assert!(!outcome.success, "stdout: {}", outcome.stdout);
+        assert!(
+            outcome.stderr.contains("non-finite"),
+            "stderr: {}",
+            outcome.stderr
+        );
+        assert!(
+            outcome.stderr.contains("ValueError"),
+            "stderr: {}",
+            outcome.stderr
+        );
+        assert!(outcome.problem.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scalar_nonfinite_integ_fails_cleanly() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("SingularInteg");
+        ws.regions = vec![Region::Math(Expression::new("i", "integ(1/x, x, -1, 1)"))];
+        let dir = test_dir("nf_integ");
+        let script = write_script(&dir, &generate_python(&ws));
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        assert!(!outcome.success, "stdout: {}", outcome.stdout);
+        assert!(
+            outcome.stderr.contains("non-finite"),
+            "stderr: {}",
+            outcome.stderr
+        );
+        assert!(
+            outcome.stderr.contains("ValueError"),
+            "stderr: {}",
+            outcome.stderr
+        );
+        assert!(outcome.problem.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plot_one_over_x_keeps_non_finite_and_saves_png() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("PlotInf");
+        let mut plot = crate::plot::PlotPane::default();
+        plot.var = "x".to_owned();
+        plot.expr = "1/x".to_owned();
+        plot.x_min = -1.0;
+        plot.x_max = 1.0;
+        plot.samples = 5;
+        ws.regions = vec![Region::Plot(plot)];
+        let dir = test_dir("plot_inf");
+        let script = write_script(&dir, &generate_python(&ws));
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        // Arrays keep inf; matplotlib skips it; the script still exits 0.
+        assert!(
+            outcome.success,
+            "problem: {:?}\nstderr: {}",
+            outcome.problem, outcome.stderr
+        );
+        assert!(dir.join("plot_1.png").exists(), "PNG not saved");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plot_singular_deriv_does_not_crash() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("PlotSingularDeriv");
+        let mut plot = crate::plot::PlotPane::default();
+        plot.var = "x".to_owned();
+        plot.expr = "deriv(1/x, x)".to_owned();
+        plot.x_min = -1.0;
+        plot.x_max = 1.0;
+        plot.samples = 5;
+        ws.regions = vec![Region::Plot(plot)];
+        let dir = test_dir("plot_sderiv");
+        let script = write_script(&dir, &generate_python(&ws));
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        // The array path must NOT raise; a finite spike at the pole is rendered.
+        assert!(
+            outcome.success,
+            "problem: {:?}\nstderr: {}",
+            outcome.problem, outcome.stderr
+        );
+        assert!(dir.join("plot_1.png").exists(), "PNG not saved");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

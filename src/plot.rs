@@ -352,4 +352,26 @@ mod tests {
             assert!(p.points.is_empty());
         }
     }
+
+    // ---- Step 7: a singular deriv sample is skipped, not the whole plot ----
+
+    #[test]
+    fn plot_singular_deriv_skips_bad_sample() {
+        let mut p = PlotPane::default();
+        // samples at x = -1, 0, 1; the pole at 0 is skipped, the rest survive.
+        let key = make_key("deriv(1/x, x)", -1.0, 1.0, 3, &[]);
+        p.rebuild(&key);
+        assert!(p.error.is_none(), "got: {:?}", p.error);
+        assert_eq!(p.points.len(), 2);
+    }
+
+    #[test]
+    fn plot_all_samples_singular_sets_nonfinite_error() {
+        let mut p = PlotPane::default();
+        // Every sample straddles or sits on the pole -> no valid points.
+        let key = make_key("deriv(1/x, x)", -1e-5, 1e-5, 3, &[]);
+        p.rebuild(&key);
+        assert!(p.points.is_empty());
+        assert!(p.error.as_ref().unwrap().contains("non-finite"));
+    }
 }

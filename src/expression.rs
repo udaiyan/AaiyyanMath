@@ -290,4 +290,35 @@ mod tests {
         e.evaluate(&h(&[]));
         assert!(e.error.is_some());
     }
+
+    // ---- Step 7: non-finite calculus surfaces a proper error ----
+
+    #[test]
+    fn nonfinite_deriv_shows_error_not_unknown_variable() {
+        let mut e = Expression::new("d", "deriv(1/x, x)");
+        e.evaluate(&h(&[("x", q(0.0))]));
+        assert!(e.result.is_none());
+        let err = e.error.as_ref().unwrap();
+        assert!(err.contains("non-finite"), "got: {err}");
+        assert!(!err.contains("Unknown variable"), "got: {err}");
+    }
+
+    #[test]
+    fn nonfinite_integ_shows_error() {
+        let mut e = Expression::new("i", "integ(1/x, x, -1, 1)");
+        e.evaluate(&h(&[]));
+        assert!(e.result.is_none());
+        assert!(e.error.as_ref().unwrap().contains("non-finite"));
+    }
+
+    #[test]
+    fn fixing_singular_input_clears_error() {
+        let mut e = Expression::new("d", "deriv(1/x, x)");
+        e.evaluate(&h(&[("x", q(0.0))]));
+        assert!(e.error.is_some());
+        e.input = "deriv(x^2, x)".to_owned();
+        e.evaluate(&h(&[("x", q(0.0))]));
+        assert!(e.error.is_none());
+        assert!((e.result.unwrap().value - 0.0).abs() < 1e-6);
+    }
 }

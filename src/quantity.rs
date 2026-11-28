@@ -501,8 +501,18 @@ pub fn numerical_derivative(
             .unwrap_or(f64::NAN)
     };
 
+    let f_at = eval_at(at);
     let f_plus = eval_at(at + h);
     let f_minus = eval_at(at - h);
+    // A pole AT the evaluation point (e.g. 1/x at 0) can still yield a finite
+    // central difference by straddling the singularity (±1e-5 -> ~1e10). Require
+    // f itself to be finite at the point and at both stencil points so the guard
+    // in expand_calculus rejects it with a clear error instead of substituting a
+    // misleading number. (Removable singularities like sin(x)/x at 0 evaluate to
+    // 0/0 = NaN here and are therefore rejected too — a documented limitation.)
+    if !f_at.is_finite() || !f_plus.is_finite() || !f_minus.is_finite() {
+        return Quantity::new(f64::NAN, Dim::ZERO);
+    }
     let deriv_value = (f_plus - f_minus) / (2.0 * h);
 
     let mut local_bindings = bindings.clone();
@@ -562,6 +572,24 @@ fn format_f64(val: f64) -> String {
     }
 }
 
+/// Turn a numerical calculus result into the text that replaces the call.
+///
+/// exmex must never see "(inf)" or "(NaN)": those parse as unknown variables and
+/// surface as a confusing "Unknown variable 'inf'". Propagate a carried
+/// `Quantity.error` if present; otherwise reject non-finite values with an
+/// actionable message. Finite results are formatted exactly as before.
+fn calculus_replacement(kind: &str, args: &str, val: Quantity) -> Result<String, String> {
+    if let Some(err) = val.error {
+        return Err(format!("{kind}({args}) failed: {err}"));
+    }
+    if !val.value.is_finite() {
+        return Err(format!(
+            "{kind}({args}) is non-finite at the evaluation point — singular or overflow"
+        ));
+    }
+    Ok(format!("({})", format_f64(val.value)))
+}
+
 pub fn expand_calculus(
     input: &str,
     bindings: &HashMap<String, Quantity>,
@@ -579,7 +607,8 @@ pub fn expand_calculus(
                 let var = parts[1].trim();
                 let at = bindings.get(var).map(|q| q.value).unwrap_or(0.0);
                 let val = numerical_derivative(expr_str, var, at, bindings);
-                processed.replace_range(start..=end, &format!("({})", format_f64(val.value)));
+                let replacement = calculus_replacement("deriv", inner, val)?;
+                processed.replace_range(start..=end, &replacement);
                 changed = true;
             } else {
                 return Err("deriv requires (expr, var)".to_string());
@@ -597,7 +626,8 @@ pub fn expand_calculus(
                     .map(|q| q.value)
                     .ok_or_else(|| "Invalid integral upper bound".to_string())?;
                 let val = numerical_integral(expr_str, var, a, b, bindings);
-                processed.replace_range(start..=end, &format!("({})", format_f64(val.value)));
+                let replacement = calculus_replacement("integ", inner, val)?;
+                processed.replace_range(start..=end, &replacement);
                 changed = true;
             } else {
                 return Err("integ requires (expr, var, a, b)".to_string());
@@ -828,13 +858,7 @@ mod tests {
     }
 
     fn eval_with(s: &str, extra: &[(&str, Quantity)]) -> Quantity {
-        let mut binds = HashMap::new();
-        for (k, v) in default_bindings() {
-            binds.insert(k.to_string(), v);
-        }
-        for (k, v) in extra {
-            binds.insert((*k).to_string(), v.clone());
-        }
+        let binds = binds_with(extra);
         let processed = expand_calculus(s, &binds).unwrap();
         let expr: FlatEx<Quantity, QuantityOpsFactory> = FlatEx::parse(&processed).unwrap();
         let var_names = expr.var_names();
@@ -847,6 +871,17 @@ mod tests {
             }
         }
         expr.eval(&vars).unwrap()
+    }
+
+    fn binds_with(extra: &[(&str, Quantity)]) -> HashMap<String, Quantity> {
+        let mut binds = HashMap::new();
+        for (k, v) in default_bindings() {
+            binds.insert(k.to_string(), v);
+        }
+        for (k, v) in extra {
+            binds.insert((*k).to_string(), v.clone());
+        }
+        binds
     }
 
     #[test]
@@ -1116,5 +1151,72 @@ mod tests {
     fn test_expand_calculus_integ() {
         let res = expand_calculus("integ(x^2, x, 0, 3)", &HashMap::new()).unwrap();
         assert_eq!(res, "(9)");
+    }
+
+    // ---- Step 7: non-finite calculus guard ----
+
+    #[test]
+    fn deriv_singular_at_zero_errors() {
+        let binds = binds_with(&[("x", q(0.0))]);
+        let err =
+            expand_calculus("deriv(1/x, x)", &binds).expect_err("expected a non-finite error");
+        assert!(err.contains("non-finite"), "got: {err}");
+        assert!(!err.contains("Unknown variable"), "got: {err}");
+    }
+
+    #[test]
+    fn deriv_singular_unbound_errors() {
+        // An unbound variable defaults to 0, where 1/x is singular.
+        let err = expand_calculus("deriv(1/x, x)", &HashMap::new())
+            .expect_err("expected a non-finite error");
+        assert!(err.contains("non-finite"), "got: {err}");
+        assert!(!err.contains("Unknown variable"), "got: {err}");
+    }
+
+    #[test]
+    fn integ_across_singularity_errors() {
+        let err = expand_calculus("integ(1/x, x, -1, 1)", &binds_with(&[]))
+            .expect_err("expected a non-finite error");
+        assert!(err.contains("non-finite"), "got: {err}");
+        assert!(err.contains("integ"), "got: {err}");
+    }
+
+    #[test]
+    fn integ_from_zero_errors() {
+        let err = expand_calculus("integ(1/x, x, 0, 1)", &binds_with(&[]))
+            .expect_err("expected a non-finite error");
+        assert!(err.contains("non-finite"), "got: {err}");
+    }
+
+    #[test]
+    fn deriv_overflow_errors() {
+        // exp(1000) overflows f64 to inf; the stencil probe rejects it.
+        let binds = binds_with(&[("x", q(1000.0))]);
+        let err =
+            expand_calculus("deriv(exp(x), x)", &binds).expect_err("expected a non-finite error");
+        assert!(err.contains("non-finite"), "got: {err}");
+    }
+
+    #[test]
+    fn sinc_derivative_at_zero_is_singular() {
+        // sin(x)/x has a removable singularity at 0, but the engine evaluates
+        // f(0) = 0/0 = NaN, so the stencil guard rejects it. Documented limit:
+        // the numeric engine cannot see removable singularities.
+        let binds = binds_with(&[("x", q(0.0))]);
+        let err =
+            expand_calculus("deriv(sin(x)/x, x)", &binds).expect_err("expected a non-finite error");
+        assert!(err.contains("non-finite"), "got: {err}");
+    }
+
+    #[test]
+    fn numerical_derivative_direct_singular_returns_nan() {
+        let val = numerical_derivative("1/x", "x", 0.0, &binds_with(&[]));
+        assert!(!val.value.is_finite());
+    }
+
+    #[test]
+    fn numerical_integral_direct_singular_nonfinite() {
+        let val = numerical_integral("1/x", "x", -1.0, 1.0, &binds_with(&[]));
+        assert!(!val.value.is_finite());
     }
 }

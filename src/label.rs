@@ -27,6 +27,7 @@ pub const RESERVED_SCRIPT_NAMES: &[&str] = &[
     "print",
     "_deriv",
     "_integ",
+    "_guard_scalar",
 ];
 
 /// A non-empty, Python-safe identifier.
@@ -102,9 +103,28 @@ mod tests {
 
     #[test]
     fn rejects_spaces_and_punctuation() {
+        // "a\\b" is a backslash; "a\u{200B}b" is a zero-width space (invisible).
+        // Written as explicit escapes so they cannot be lost in copy/paste.
         for name in [
-            "my var", "a b", "a-b", "a.b", "a;b", "a,b", "a'b", "a\"b", "a/b", "a\\b", "a(b)",
-            "a[0]", "a+b", "a=b", "a#", "a\nb", "a\tb", "a:b",
+            "my var",
+            "a b",
+            "a-b",
+            "a.b",
+            "a;b",
+            "a,b",
+            "a'b",
+            "a\"b",
+            "a/b",
+            "a\\b",
+            "a\u{200B}b",
+            "a(b)",
+            "a[0]",
+            "a+b",
+            "a=b",
+            "a#",
+            "a\nb",
+            "a\tb",
+            "a:b",
         ] {
             assert!(validate_identifier(name).is_err(), "accepted {name:?}");
         }

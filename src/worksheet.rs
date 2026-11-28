@@ -93,7 +93,7 @@ impl Worksheet {
             }
             ui.add_space(10.0);
             ui.separator();
-            ui.add_space(5.0);
+            ui.add_space(10.0);
         }
 
         if let Some(idx) = remove_idx {
@@ -269,5 +269,31 @@ mod tests {
         ws.evaluate_all();
         assert_eq!(ws.bindings.get("a").unwrap().value, 14.0);
         assert_eq!(ws.bindings.get("b").unwrap().value, 28.0);
+    }
+
+    // ---- Step 7: a non-finite calculus region breaks the chain below it ----
+
+    #[test]
+    fn nonfinite_calculus_breaks_chain() {
+        let mut ws = Worksheet::new("Test");
+        ws.regions = vec![
+            Region::Math(Expression::new("x", "0")),
+            Region::Math(Expression::new("d", "deriv(1/x, x)")),
+            Region::Math(Expression::new("e", "d * 2")),
+        ];
+        ws.evaluate_all();
+        assert_eq!(ws.bindings.get("x").unwrap().value, 0.0);
+        assert!(!ws.bindings.contains_key("d"));
+        assert!(!ws.bindings.contains_key("e"));
+        assert!(get_math_mut(&mut ws, 1)
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("non-finite"));
+        assert!(get_math_mut(&mut ws, 2)
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("Unknown variable"));
     }
 }

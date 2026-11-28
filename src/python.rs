@@ -32,11 +32,29 @@ pub fn generate_python(ws: &Worksheet) -> String {
     code.push_str("pi = math.pi\n");
     code.push_str("e = math.e\n\n");
 
-    // Replacements for scipy.misc.derivative (removed in SciPy 1.12) and quad.
-    // These mirror the Rust engine and work on scalars AND numpy arrays,
-    // so deriv(...) inside a plot region evaluates over the whole range.
+    // Numerical calculus helpers (no scipy). They mirror the Rust engine:
+    //  * SCALAR results must be finite — _guard_scalar raises a clear ValueError
+    //    so a singular math region fails cleanly instead of printing inf/NaN.
+    //  * ARRAY results (plot regions) keep nan/inf untouched so matplotlib skips
+    //    the bad samples rather than failing the whole plot.
+    // _deriv additionally probes f at the point itself on the scalar path, because
+    // a central difference can straddle a pole and return a finite-but-wrong value
+    // (exactly what the Rust stencil guard does).
+    code.push_str("def _guard_scalar(name, value):\n");
+    code.push_str("    v = getattr(value, \"magnitude\", value)\n");
+    code.push_str("    if np.ndim(v) == 0 and not np.all(np.isfinite(v)):\n");
+    code.push_str("        raise ValueError(name + \" is non-finite at the evaluation point - singular or overflow\")\n");
+    code.push_str("    return value\n\n");
     code.push_str("def _deriv(f, x, h=1e-5):\n");
     code.push_str("    x = getattr(x, \"magnitude\", x)\n");
+    code.push_str("    if np.ndim(x) == 0:\n");
+    code.push_str("        try:\n");
+    code.push_str("            _guard_scalar(\"deriv\", f(x))\n");
+    code.push_str("            fp = _guard_scalar(\"deriv\", f(x + h))\n");
+    code.push_str("            fm = _guard_scalar(\"deriv\", f(x - h))\n");
+    code.push_str("            return _guard_scalar(\"deriv\", (fp - fm) / (2 * h))\n");
+    code.push_str("        except (ZeroDivisionError, OverflowError) as exc:\n");
+    code.push_str("            raise ValueError(\"deriv is non-finite at the evaluation point - singular or overflow\") from exc\n");
     code.push_str("    return (f(x + h) - f(x - h)) / (2 * h)\n\n");
     code.push_str("def _integ(f, a, b, n=1000):\n");
     code.push_str("    a = getattr(a, \"magnitude\", a)\n");
@@ -44,7 +62,8 @@ pub fn generate_python(ws: &Worksheet) -> String {
     code.push_str("    xs = np.linspace(a, b, n + 1)\n");
     code.push_str("    ys = f(xs) * np.ones_like(xs)\n");
     code.push_str("    h = (b - a) / n\n");
-    code.push_str("    return (h / 3) * (ys[0] + ys[-1] + 4 * np.sum(ys[1:-1:2]) + 2 * np.sum(ys[2:-2:2]))\n\n");
+    code.push_str("    total = (h / 3) * (ys[0] + ys[-1] + 4 * np.sum(ys[1:-1:2]) + 2 * np.sum(ys[2:-2:2]))\n");
+    code.push_str("    return _guard_scalar(\"integ\", total)\n\n");
 
     for (i, region) in ws.regions.iter().enumerate() {
         match region {
@@ -468,5 +487,40 @@ mod tests {
         let code = generate_python(&ws);
         assert!(code.contains("t = np.linspace("));
         assert!(code.contains("plt.plot(t, y)"));
+    }
+
+    // ---- Step 7: scalar finiteness guard mirrors the Rust engine ----
+
+    #[test]
+    fn helpers_include_scalar_finiteness_guard() {
+        let code = generate_python(&make_math_ws("a", "1"));
+        assert!(code.contains("def _guard_scalar(name, value):"));
+        assert!(code.contains("is non-finite at the evaluation point - singular or overflow"));
+        assert!(code.contains("np.ndim(v) == 0"));
+    }
+
+    #[test]
+    fn deriv_helper_guards_scalars_but_passes_arrays_through() {
+        let code = generate_python(&make_math_ws("a", "1"));
+        // Scalar branch probes f at the point itself (mirrors the Rust stencil).
+        assert!(code.contains("if np.ndim(x) == 0:"));
+        assert!(code.contains("_guard_scalar(\"deriv\", f(x))"));
+        // Array path stays an unguarded central difference so matplotlib can
+        // skip nan/inf samples instead of failing the whole plot.
+        assert!(code.contains("return (f(x + h) - f(x - h)) / (2 * h)"));
+    }
+
+    #[test]
+    fn integ_helper_guards_its_scalar_result() {
+        let code = generate_python(&make_math_ws("a", "1"));
+        assert!(code.contains("return _guard_scalar(\"integ\", total)"));
+    }
+
+    #[test]
+    fn guard_helper_name_is_reserved() {
+        // _guard_scalar is script machinery now, so it cannot be a user label.
+        assert!(crate::label::validate_identifier("_guard_scalar").is_err());
+        let code = generate_python(&make_math_ws("_guard_scalar", "1"));
+        assert!(code.contains("# Skipped math region 1: invalid label"));
     }
 }
