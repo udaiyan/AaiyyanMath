@@ -29,6 +29,49 @@ pub fn generate_python(ws: &Worksheet) -> String {
     code.push_str("ms = ureg.millisecond\n");
     code.push_str("us = ureg.microsecond\n");
     code.push_str("ns = ureg.nanosecond\n");
+    // Derived SI units (Step 8) — mirror quantity::default_bindings.
+    code.push_str("N = ureg.newton\n");
+    code.push_str("J = ureg.joule\n");
+    code.push_str("W = ureg.watt\n");
+    code.push_str("Pa = ureg.pascal\n");
+    code.push_str("Hz = ureg.hertz\n");
+    code.push_str("C = ureg.coulomb\n");
+    code.push_str("V = ureg.volt\n");
+    code.push_str("ohm = ureg.ohm\n");
+    code.push_str("F = ureg.farad\n");
+    code.push_str("H = ureg.henry\n");
+    code.push_str("Wb = ureg.weber\n");
+    code.push_str("T = ureg.tesla\n");
+    code.push_str("S = ureg.siemens\n");
+    // Curated prefixed forms (pint applies prefixes systematically).
+    code.push_str("kN = ureg.kilonewton\n");
+    code.push_str("MN = ureg.meganewton\n");
+    code.push_str("kJ = ureg.kilojoule\n");
+    code.push_str("MJ = ureg.megajoule\n");
+    code.push_str("mW = ureg.milliwatt\n");
+    code.push_str("kW = ureg.kilowatt\n");
+    code.push_str("MW = ureg.megawatt\n");
+    code.push_str("hPa = ureg.hectopascal\n");
+    code.push_str("kPa = ureg.kilopascal\n");
+    code.push_str("MPa = ureg.megapascal\n");
+    code.push_str("kHz = ureg.kilohertz\n");
+    code.push_str("MHz = ureg.megahertz\n");
+    code.push_str("GHz = ureg.gigahertz\n");
+    code.push_str("uV = ureg.microvolt\n");
+    code.push_str("mV = ureg.millivolt\n");
+    code.push_str("kV = ureg.kilovolt\n");
+    code.push_str("uA = ureg.microampere\n");
+    code.push_str("mA = ureg.milliampere\n");
+    code.push_str("kohm = ureg.kiloohm\n");
+    code.push_str("Mohm = ureg.megaohm\n");
+    code.push_str("mF = ureg.millifarad\n");
+    code.push_str("uF = ureg.microfarad\n");
+    code.push_str("nF = ureg.nanofarad\n");
+    code.push_str("pF = ureg.picofarad\n");
+    code.push_str("mH = ureg.millihenry\n");
+    code.push_str("uH = ureg.microhenry\n");
+    code.push_str("nH = ureg.nanohenry\n");
+    code.push_str("pH = ureg.picohenry\n");
     code.push_str("pi = math.pi\n");
     code.push_str("e = math.e\n\n");
 
@@ -522,5 +565,113 @@ mod tests {
         assert!(crate::label::validate_identifier("_guard_scalar").is_err());
         let code = generate_python(&make_math_ws("_guard_scalar", "1"));
         assert!(code.contains("# Skipped math region 1: invalid label"));
+    }
+
+    // ---- Step 8: derived SI units + prefixes mirrored through pint ----
+
+    #[test]
+    fn header_binds_derived_units() {
+        let code = generate_python(&make_math_ws("a", "1"));
+        for line in [
+            "N = ureg.newton",
+            "J = ureg.joule",
+            "W = ureg.watt",
+            "Pa = ureg.pascal",
+            "Hz = ureg.hertz",
+            "C = ureg.coulomb",
+            "V = ureg.volt",
+            "ohm = ureg.ohm",
+            "F = ureg.farad",
+            "H = ureg.henry",
+            "Wb = ureg.weber",
+            "T = ureg.tesla",
+            "S = ureg.siemens",
+        ] {
+            assert!(code.contains(line), "missing header line: {line}");
+        }
+    }
+
+    #[test]
+    fn header_binds_prefixed_units() {
+        let code = generate_python(&make_math_ws("a", "1"));
+        for line in [
+            "kN = ureg.kilonewton",
+            "MN = ureg.meganewton",
+            "kJ = ureg.kilojoule",
+            "MJ = ureg.megajoule",
+            "mW = ureg.milliwatt",
+            "kW = ureg.kilowatt",
+            "MW = ureg.megawatt",
+            "hPa = ureg.hectopascal",
+            "kPa = ureg.kilopascal",
+            "MPa = ureg.megapascal",
+            "kHz = ureg.kilohertz",
+            "MHz = ureg.megahertz",
+            "GHz = ureg.gigahertz",
+            "uV = ureg.microvolt",
+            "mV = ureg.millivolt",
+            "kV = ureg.kilovolt",
+            "uA = ureg.microampere",
+            "mA = ureg.milliampere",
+            "kohm = ureg.kiloohm",
+            "Mohm = ureg.megaohm",
+            "mF = ureg.millifarad",
+            "uF = ureg.microfarad",
+            "nF = ureg.nanofarad",
+            "pF = ureg.picofarad",
+            "mH = ureg.millihenry",
+            "uH = ureg.microhenry",
+            "nH = ureg.nanohenry",
+            "pH = ureg.picohenry",
+        ] {
+            assert!(code.contains(line), "missing header line: {line}");
+        }
+    }
+
+    #[test]
+    fn derived_units_pass_through_to_python() {
+        // Units are plain identifiers; only juxtaposition/^/functions rewrite.
+        assert_eq!(to_python("5 N"), "5*N");
+        assert_eq!(to_python("V / A"), "V/A");
+        assert_eq!(to_python("2 kN + 3 N"), "2*kN+3*N");
+        assert_eq!(to_python("100 mV / 2 ohm"), "100*mV/(2*ohm)");
+    }
+
+    #[test]
+    fn ohm_law_codegen() {
+        assert_eq!(to_python("6 V / 2 A"), "6*V/(2*A)");
+        assert_eq!(to_python("2 A * 3 ohm"), "2*A*3*ohm");
+        assert_eq!(to_python("100 W * 60 s"), "100*W*60*s");
+    }
+
+    #[test]
+    fn derived_unit_region_generates() {
+        let ws = make_math_ws("res", "6 V / 2 A");
+        let code = generate_python(&ws);
+        assert!(code.contains("res = 6*V/(2*A)"));
+        assert!(code.contains("print('res =', res)"));
+    }
+
+    #[test]
+    fn every_default_binding_has_a_python_header_line() {
+        // Strong parity guard: every Rust binding must be assigned in the
+        // Python header, or the two engines would diverge. The leading "\n"
+        // anchors to a full line so "m = " cannot match inside "mm = ".
+        let code = generate_python(&make_math_ws("a", "1"));
+        for (name, _) in crate::quantity::default_bindings() {
+            assert!(
+                code.contains(&format!("\n{name} = ")),
+                "binding {name} has no Python header assignment"
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_case_distinct_in_python() {
+        assert_eq!(to_python("MW"), "MW");
+        assert_eq!(to_python("mW"), "mW");
+        let code = generate_python(&make_math_ws("a", "1"));
+        assert!(code.contains("\nMW = ureg.megawatt"));
+        assert!(code.contains("\nmW = ureg.milliwatt"));
     }
 }

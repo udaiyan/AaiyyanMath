@@ -19,6 +19,21 @@ impl Dim {
     pub const AMOUNT: Dim = Dim([0, 0, 0, 0, 0, 1, 0]);
     pub const LUMINOUS: Dim = Dim([0, 0, 0, 0, 0, 0, 1]);
 
+    // Derived SI dimensions (Step 8). Order: [kg, m, s, A, K, mol, cd].
+    pub const FORCE: Dim = Dim([1, 1, -2, 0, 0, 0, 0]); // N
+    pub const ENERGY: Dim = Dim([1, 2, -2, 0, 0, 0, 0]); // J
+    pub const POWER: Dim = Dim([1, 2, -3, 0, 0, 0, 0]); // W
+    pub const PRESSURE: Dim = Dim([1, -1, -2, 0, 0, 0, 0]); // Pa
+    pub const FREQUENCY: Dim = Dim([0, 0, -1, 0, 0, 0, 0]); // Hz
+    pub const CHARGE: Dim = Dim([0, 0, 1, 1, 0, 0, 0]); // C
+    pub const VOLTAGE: Dim = Dim([1, 2, -3, -1, 0, 0, 0]); // V
+    pub const RESISTANCE: Dim = Dim([1, 2, -3, -2, 0, 0, 0]); // ohm
+    pub const CAPACITANCE: Dim = Dim([-1, -2, 4, 2, 0, 0, 0]); // F
+    pub const INDUCTANCE: Dim = Dim([1, 2, -2, -2, 0, 0, 0]); // H
+    pub const FLUX: Dim = Dim([1, 2, -2, -1, 0, 0, 0]); // Wb
+    pub const FLUX_DENSITY: Dim = Dim([1, 0, -2, -1, 0, 0, 0]); // T
+    pub const CONDUCTANCE: Dim = Dim([-1, -2, 3, 2, 0, 0, 0]); // S
+
     pub fn is_zero(&self) -> bool {
         self.0.iter().all(|&x| x == 0)
     }
@@ -72,8 +87,32 @@ impl Div for Dim {
     }
 }
 
+/// Derived SI dimensions rendered by `Dim::Display` with their unit symbol.
+/// One shared table so the binding list and the display can never drift apart.
+/// `Hz` (s^-1) is deliberately absent — see the `Display` impl for why.
+const DERIVED_DIM_NAMES: &[(Dim, &str)] = &[
+    (Dim::FORCE, "N"),
+    (Dim::ENERGY, "J"),
+    (Dim::POWER, "W"),
+    (Dim::PRESSURE, "Pa"),
+    (Dim::CHARGE, "C"),
+    (Dim::VOLTAGE, "V"),
+    (Dim::RESISTANCE, "ohm"),
+    (Dim::CAPACITANCE, "F"),
+    (Dim::INDUCTANCE, "H"),
+    (Dim::FLUX, "Wb"),
+    (Dim::FLUX_DENSITY, "T"),
+    (Dim::CONDUCTANCE, "S"),
+];
+
 impl fmt::Display for Dim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // An exact match to a named derived unit renders with its symbol (N, J, W…).
+        // Hz is intentionally excluded: s^-1 is ambiguous (frequency, decay rate,
+        // angular velocity), so inverse time keeps its base-unit rendering.
+        if let Some((_, name)) = DERIVED_DIM_NAMES.iter().find(|(d, _)| d == self) {
+            return write!(f, " {}", name);
+        }
         let names = ["kg", "m", "s", "A", "K", "mol", "cd"];
         let mut parts = Vec::new();
         for i in 0..7 {
@@ -435,6 +474,49 @@ pub fn default_bindings() -> Vec<(&'static str, Quantity)> {
         ("ms", Quantity::new(0.001, Dim::TIME)),
         ("us", Quantity::new(1e-6, Dim::TIME)),
         ("ns", Quantity::new(1e-9, Dim::TIME)),
+        // Derived SI units (Step 8). Values are exact by definition.
+        ("N", Quantity::new(1.0, Dim::FORCE)),
+        ("J", Quantity::new(1.0, Dim::ENERGY)),
+        ("W", Quantity::new(1.0, Dim::POWER)),
+        ("Pa", Quantity::new(1.0, Dim::PRESSURE)),
+        ("Hz", Quantity::new(1.0, Dim::FREQUENCY)),
+        ("C", Quantity::new(1.0, Dim::CHARGE)),
+        ("V", Quantity::new(1.0, Dim::VOLTAGE)),
+        ("ohm", Quantity::new(1.0, Dim::RESISTANCE)),
+        ("F", Quantity::new(1.0, Dim::CAPACITANCE)),
+        ("H", Quantity::new(1.0, Dim::INDUCTANCE)),
+        ("Wb", Quantity::new(1.0, Dim::FLUX)),
+        ("T", Quantity::new(1.0, Dim::FLUX_DENSITY)),
+        ("S", Quantity::new(1.0, Dim::CONDUCTANCE)),
+        // Curated prefixed forms (flat bindings, same style as km/ms/us; u = micro).
+        ("kN", Quantity::new(1e3, Dim::FORCE)),
+        ("MN", Quantity::new(1e6, Dim::FORCE)),
+        ("kJ", Quantity::new(1e3, Dim::ENERGY)),
+        ("MJ", Quantity::new(1e6, Dim::ENERGY)),
+        ("mW", Quantity::new(1e-3, Dim::POWER)),
+        ("kW", Quantity::new(1e3, Dim::POWER)),
+        ("MW", Quantity::new(1e6, Dim::POWER)),
+        ("hPa", Quantity::new(1e2, Dim::PRESSURE)),
+        ("kPa", Quantity::new(1e3, Dim::PRESSURE)),
+        ("MPa", Quantity::new(1e6, Dim::PRESSURE)),
+        ("kHz", Quantity::new(1e3, Dim::FREQUENCY)),
+        ("MHz", Quantity::new(1e6, Dim::FREQUENCY)),
+        ("GHz", Quantity::new(1e9, Dim::FREQUENCY)),
+        ("uV", Quantity::new(1e-6, Dim::VOLTAGE)),
+        ("mV", Quantity::new(1e-3, Dim::VOLTAGE)),
+        ("kV", Quantity::new(1e3, Dim::VOLTAGE)),
+        ("uA", Quantity::new(1e-6, Dim::CURRENT)),
+        ("mA", Quantity::new(1e-3, Dim::CURRENT)),
+        ("kohm", Quantity::new(1e3, Dim::RESISTANCE)),
+        ("Mohm", Quantity::new(1e6, Dim::RESISTANCE)),
+        ("mF", Quantity::new(1e-3, Dim::CAPACITANCE)),
+        ("uF", Quantity::new(1e-6, Dim::CAPACITANCE)),
+        ("nF", Quantity::new(1e-9, Dim::CAPACITANCE)),
+        ("pF", Quantity::new(1e-12, Dim::CAPACITANCE)),
+        ("mH", Quantity::new(1e-3, Dim::INDUCTANCE)),
+        ("uH", Quantity::new(1e-6, Dim::INDUCTANCE)),
+        ("nH", Quantity::new(1e-9, Dim::INDUCTANCE)),
+        ("pH", Quantity::new(1e-12, Dim::INDUCTANCE)),
         ("pi", Quantity::new(std::f64::consts::PI, Dim::ZERO)),
         ("e", Quantity::new(std::f64::consts::E, Dim::ZERO)),
     ]
@@ -1218,5 +1300,239 @@ mod tests {
     fn numerical_integral_direct_singular_nonfinite() {
         let val = numerical_integral("1/x", "x", -1.0, 1.0, &binds_with(&[]));
         assert!(!val.value.is_finite());
+    }
+
+    // ---- Step 8: derived SI units, prefixes, and display conversion ----
+
+    #[test]
+    fn derived_unit_values_and_dims() {
+        for (name, dim) in [
+            ("N", Dim::FORCE),
+            ("J", Dim::ENERGY),
+            ("W", Dim::POWER),
+            ("Pa", Dim::PRESSURE),
+            ("Hz", Dim::FREQUENCY),
+            ("C", Dim::CHARGE),
+            ("V", Dim::VOLTAGE),
+            ("ohm", Dim::RESISTANCE),
+            ("F", Dim::CAPACITANCE),
+            ("H", Dim::INDUCTANCE),
+            ("Wb", Dim::FLUX),
+            ("T", Dim::FLUX_DENSITY),
+            ("S", Dim::CONDUCTANCE),
+        ] {
+            let unit = eval_str(name);
+            assert_eq!(unit.value, 1.0, "unit {name}");
+            assert_eq!(unit.dim, dim, "unit {name}");
+            assert!(unit.error.is_none(), "unit {name}");
+        }
+    }
+
+    #[test]
+    fn derived_unit_dimension_algebra() {
+        // Each identity is 1.0 in the named derived dimension.
+        for (expr, dim) in [
+            ("V / A", Dim::RESISTANCE),
+            ("N m", Dim::ENERGY),
+            ("W s", Dim::ENERGY),
+            ("Pa m^2", Dim::FORCE),
+            ("C / V", Dim::CAPACITANCE),
+            ("V s / A", Dim::INDUCTANCE),
+            ("Wb / m^2", Dim::FLUX_DENSITY),
+            ("1 / ohm", Dim::CONDUCTANCE),
+            ("A s", Dim::CHARGE),
+            ("J / s", Dim::POWER),
+            ("N / m^2", Dim::PRESSURE),
+            ("1 / s", Dim::FREQUENCY),
+        ] {
+            let res = eval_str(expr);
+            assert_eq!(res.value, 1.0, "{expr}");
+            assert_eq!(res.dim, dim, "{expr}");
+        }
+    }
+
+    #[test]
+    fn prefixed_unit_values() {
+        for (name, value, dim) in [
+            ("kN", 1e3, Dim::FORCE),
+            ("MN", 1e6, Dim::FORCE),
+            ("kJ", 1e3, Dim::ENERGY),
+            ("MJ", 1e6, Dim::ENERGY),
+            ("mW", 1e-3, Dim::POWER),
+            ("kW", 1e3, Dim::POWER),
+            ("MW", 1e6, Dim::POWER),
+            ("hPa", 1e2, Dim::PRESSURE),
+            ("kPa", 1e3, Dim::PRESSURE),
+            ("MPa", 1e6, Dim::PRESSURE),
+            ("kHz", 1e3, Dim::FREQUENCY),
+            ("MHz", 1e6, Dim::FREQUENCY),
+            ("GHz", 1e9, Dim::FREQUENCY),
+            ("uV", 1e-6, Dim::VOLTAGE),
+            ("mV", 1e-3, Dim::VOLTAGE),
+            ("kV", 1e3, Dim::VOLTAGE),
+            ("uA", 1e-6, Dim::CURRENT),
+            ("mA", 1e-3, Dim::CURRENT),
+            ("kohm", 1e3, Dim::RESISTANCE),
+            ("Mohm", 1e6, Dim::RESISTANCE),
+            ("mF", 1e-3, Dim::CAPACITANCE),
+            ("uF", 1e-6, Dim::CAPACITANCE),
+            ("nF", 1e-9, Dim::CAPACITANCE),
+            ("pF", 1e-12, Dim::CAPACITANCE),
+            ("mH", 1e-3, Dim::INDUCTANCE),
+            ("uH", 1e-6, Dim::INDUCTANCE),
+            ("nH", 1e-9, Dim::INDUCTANCE),
+            ("pH", 1e-12, Dim::INDUCTANCE),
+        ] {
+            let unit = eval_str(name);
+            assert_eq!(unit.value, value, "unit {name}");
+            assert_eq!(unit.dim, dim, "unit {name}");
+        }
+    }
+
+    #[test]
+    fn prefix_case_sensitivity() {
+        // Mega vs milli are distinct bindings, not a case-insensitive collision.
+        assert_eq!(eval_str("MW").value, 1e6);
+        assert_eq!(eval_str("mW").value, 1e-3);
+        assert_eq!(eval_str("MN").value, 1e6);
+        assert_eq!(eval_str("Mohm").value, 1e6);
+        assert_eq!(eval_str("kohm").value, 1e3);
+        assert_eq!(eval_str("MW").dim, Dim::POWER);
+        assert_eq!(eval_str("mW").dim, Dim::POWER);
+    }
+
+    #[test]
+    fn derived_units_compose_with_numbers() {
+        let sum = eval_str("2 kN + 3 N");
+        assert_eq!(sum.value, 2003.0);
+        assert_eq!(sum.dim, Dim::FORCE);
+
+        let current = eval_str("100 mV / 2 ohm");
+        assert!((current.value - 0.05).abs() < 1e-12);
+        assert_eq!(current.dim, Dim::CURRENT);
+    }
+
+    #[test]
+    fn ohm_law_relations() {
+        let v = eval_str("2 A * 3 ohm");
+        assert_eq!(v.value, 6.0);
+        assert_eq!(v.dim, Dim::VOLTAGE);
+
+        let i = eval_str("6 V / 3 ohm");
+        assert_eq!(i.value, 2.0);
+        assert_eq!(i.dim, Dim::CURRENT);
+
+        let r = eval_str("6 V / 2 A");
+        assert_eq!(r.value, 3.0);
+        assert_eq!(r.dim, Dim::RESISTANCE);
+    }
+
+    #[test]
+    fn energy_power_relations() {
+        let e = eval_str("100 W * 60 s");
+        assert_eq!(e.value, 6000.0);
+        assert_eq!(e.dim, Dim::ENERGY);
+
+        let p = eval_str("6000 J / 60 s");
+        assert_eq!(p.value, 100.0);
+        assert_eq!(p.dim, Dim::POWER);
+    }
+
+    #[test]
+    fn display_renders_derived_names() {
+        for (dim, text) in [
+            (Dim::FORCE, " N"),
+            (Dim::ENERGY, " J"),
+            (Dim::POWER, " W"),
+            (Dim::PRESSURE, " Pa"),
+            (Dim::CHARGE, " C"),
+            (Dim::VOLTAGE, " V"),
+            (Dim::RESISTANCE, " ohm"),
+            (Dim::CAPACITANCE, " F"),
+            (Dim::INDUCTANCE, " H"),
+            (Dim::FLUX, " Wb"),
+            (Dim::FLUX_DENSITY, " T"),
+            (Dim::CONDUCTANCE, " S"),
+        ] {
+            assert_eq!(dim.to_string(), text);
+        }
+        assert_eq!(eval_str("3 N").to_string(), "3 N");
+        assert_eq!(eval_str("2 kg * 3 m / s^2").to_string(), "6 N");
+    }
+
+    #[test]
+    fn display_keeps_hz_as_inverse_seconds() {
+        // Hz is dimensionally s^-1, which is ambiguous (frequency, decay rate,
+        // angular velocity), so it is NOT auto-rendered as Hz.
+        assert_eq!(Dim::FREQUENCY.to_string(), " s^-1");
+        assert_eq!(eval_str("5 Hz").to_string(), "5 s^-1");
+    }
+
+    #[test]
+    fn display_base_units_unchanged() {
+        assert_eq!(Dim::ZERO.to_string(), "");
+        assert_eq!(Dim::LENGTH.to_string(), " m");
+        assert_eq!(Dim::MASS.to_string(), " kg");
+        assert_eq!((Dim::LENGTH / Dim::TIME).to_string(), " m·s^-1");
+    }
+
+    #[test]
+    fn display_unmatched_derived_falls_back_to_base() {
+        // Impulse (N·s) is not a named derived unit -> base rendering.
+        let impulse = Dim::FORCE * Dim::TIME;
+        assert_eq!(impulse.to_string(), " kg·m·s^-1");
+    }
+
+    #[test]
+    fn all_default_binding_names_are_valid_labels() {
+        // Every unit/constant name must be a legal user label (shadowing is
+        // allowed), so the Rust table and the Python header stay in sync.
+        for (name, _) in default_bindings() {
+            assert!(
+                crate::label::validate_label(name).is_ok(),
+                "binding {name} is not a valid label"
+            );
+        }
+    }
+
+    #[test]
+    fn default_bindings_have_no_duplicates() {
+        use std::collections::HashSet;
+        let binds = default_bindings();
+        let names: HashSet<&str> = binds.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names.len(), binds.len(), "duplicate binding name");
+    }
+
+    #[test]
+    fn user_label_shadows_derived_unit() {
+        // Mathcad allows a user label to shadow a unit; the label wins.
+        let r = eval_with("V + 1", &[("V", q(5.0))]);
+        assert_eq!(r.value, 6.0);
+        assert!(r.dim.is_zero());
+    }
+
+    #[test]
+    fn derived_units_in_min_max() {
+        let mn = eval_str("min(2 N, 3 N)");
+        assert_eq!(mn.value, 2.0);
+        assert_eq!(mn.dim, Dim::FORCE);
+
+        let mx = eval_str("max(1 kN, 500 N)");
+        assert_eq!(mx.value, 1000.0);
+        assert_eq!(mx.dim, Dim::FORCE);
+    }
+
+    #[test]
+    fn derived_unit_dimension_mismatch() {
+        let bad = eval_str("2 N + 3 J");
+        assert!(bad.error.is_some());
+        assert!(bad.error.unwrap().contains("Dimension mismatch"));
+    }
+
+    #[test]
+    fn sqrt_of_derived_unit_squared() {
+        let r = eval_str("sqrt(4 N^2)");
+        assert_eq!(r.value, 2.0);
+        assert_eq!(r.dim, Dim::FORCE);
     }
 }

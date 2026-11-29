@@ -37,6 +37,12 @@ multiplication/division compose them; transcendental functions require
 dimensionless arguments.
 
 - Base units: `m s kg A K mol cd`; prefixed: `km cm mm g ms us ns`; constants `pi e`.
+- Derived SI units: `N J W Pa Hz V ohm F H C Wb T S`, plus curated prefixed forms
+  (`kN MN kJ MJ mW kW MW hPa kPa MPa kHz MHz GHz uV mV kV uA mA kohm Mohm mF uF nF pF mH uH nH pH`).
+  A result whose dimension exactly matches a derived unit is displayed with its
+  symbol (`6 N`, `3 ohm`). `Hz` is the exception: inverse time stays `s^-1` because
+  it is ambiguous (frequency, decay rate, angular velocity). A user label may shadow
+  any unit (Mathcad allows it); the label wins.
 - Implicit multiplication (`5 m`, `2(x)`, `3 sin(x)`) binds **tighter than `*` and `/`**
   (Mathcad semantics); powers bind tighter still. `ms` is one unit (milliseconds),
   `m s` is metres·seconds.
@@ -47,6 +53,7 @@ v := 5 m / 2 s        →  2.5 m·s^-1      (juxtaposition groups: 5m / (2s))
 v := 5 m / (2 s)      →  2.5 m·s^-1      (parentheses still work)
 half := 1 / 2 m       →  0.5 m^-1        (1 / (2m), not (1/2)·m)
 area := 2 m^2         →  2 m^2           (power binds tighter: 2·(m^2))
+force := 2 kg * 3 m / s^2 → 6 N          (matching derived dims render as N, J, W…)
 bad := 2 + 3 m        →  Dimension mismatch
 ```
 
@@ -122,8 +129,7 @@ CI (GitHub Actions) runs tests on Ubuntu + Windows; fmt/clippy are gating.
 
 ## Roadmap
 
-- Non-finite calculus guards
-- Derived units (N, J, W, Pa, Hz, V, Ω…), fractional exponents, variadic min/max, `root(f, x, guess)`
+- Fractional exponents, variadic min/max, `atan2`/`mod`/`factorial`, `root(f, x, guess)`
 - Range variables, vectors, matrices
 - Symbolic CAS (Symbolica) with the numerical engine as fallback
 - 2D WYSIWYG equation editing, real file dialogs, undo/redo
