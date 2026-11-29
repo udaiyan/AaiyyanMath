@@ -674,4 +674,70 @@ mod tests {
         assert!(code.contains("\nMW = ureg.megawatt"));
         assert!(code.contains("\nmW = ureg.milliwatt"));
     }
+
+    // ---- Step 9: fractional exponents + variadic min/max codegen ----
+
+    #[test]
+    fn variadic_min_max_codegen() {
+        assert_eq!(to_python("min(a,b,c)"), "np.minimum(np.minimum(a,b),c)");
+        assert_eq!(to_python("max(a, b, c)"), "np.maximum(np.maximum(a,b),c)");
+        assert_eq!(
+            to_python("min(a,b,c,d)"),
+            "np.minimum(np.minimum(np.minimum(a,b),c),d)"
+        );
+        assert_eq!(
+            to_python("max(2 m, 3 m, 1 m)"),
+            "np.maximum(np.maximum(2*m,3*m),1*m)"
+        );
+    }
+
+    #[test]
+    fn variadic_nested_and_single_arg_codegen() {
+        assert_eq!(
+            to_python("min(a, max(b,c,d), e)"),
+            "np.minimum(np.minimum(a,np.maximum(np.maximum(b,c),d)),e)"
+        );
+        // 1-2 arguments keep the plain binary form.
+        assert_eq!(to_python("min(a)"), "np.minimum(a)");
+        assert_eq!(to_python("min(2 m, 3 m)"), "np.minimum(2*m,3*m)");
+    }
+
+    #[test]
+    fn variadic_with_juxtaposition_codegen() {
+        assert_eq!(to_python("2 min(3,1,2)"), "2*np.minimum(np.minimum(3,1),2)");
+        assert_eq!(
+            to_python("min(5 m / 2 s, 3 m, 1 m)"),
+            "np.minimum(np.minimum(5*m/(2*s),3*m),1*m)"
+        );
+    }
+
+    #[test]
+    fn fractional_exponent_codegen() {
+        assert_eq!(to_python("x^0.5"), "x**0.5");
+        assert_eq!(to_python("4 m^0.5"), "4*m**0.5");
+        assert_eq!(to_python("(-1)^0.5"), "(-1)**0.5");
+        assert_eq!(to_python("2^-0.5"), "2**-0.5");
+        assert_eq!(to_python("8^(1/3)"), "8**(1/3)");
+    }
+
+    #[test]
+    fn variadic_region_generates() {
+        let ws = make_math_ws("m1", "min(3, 1, 2)");
+        let code = generate_python(&ws);
+        assert!(code.contains("m1 = np.minimum(np.minimum(3,1),2)"));
+        assert!(code.contains("print('m1 =', m1)"));
+    }
+
+    #[test]
+    fn variadic_plot_codegen() {
+        // Elementwise over the linspace array; no deriv/integ involved.
+        assert_eq!(
+            to_python_ctx("min(x, 1, 2)", Some("x")),
+            "np.minimum(np.minimum(x,1),2)"
+        );
+        assert_eq!(
+            to_python_ctx("max(x, 0, 1)", Some("x")),
+            "np.maximum(np.maximum(x,0),1)"
+        );
+    }
 }

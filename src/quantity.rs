@@ -251,7 +251,9 @@ impl FromStr for Quantity {
 }
 
 /// Functions whose name followed by `(` is application, not juxtaposition.
-/// `deriv`/`integ` are expanded later by `expand_calculus`.
+/// `deriv`/`integ` are expanded later by `expand_calculus`. `min`/`max` are
+/// binary operators in both engines, so 3+ arguments are folded into nested
+/// binary calls by `Rewriter::variadic_args`.
 const FUNCTIONS: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "ln", "log", "exp",
     "sqrt", "abs", "min", "max", "floor", "ceil", "round", "deriv", "integ",
@@ -356,7 +358,11 @@ impl Rewriter {
                 if FUNCTIONS.contains(&name.as_str()) && matches!(self.peek(), Some(Tok::LParen)) {
                     self.pos += 1;
                     out.push('(');
-                    out.push_str(&self.seq());
+                    if name == "min" || name == "max" {
+                        out.push_str(&self.variadic_args(&name));
+                    } else {
+                        out.push_str(&self.seq());
+                    }
                     if matches!(self.peek(), Some(Tok::RParen)) {
                         self.pos += 1;
                         out.push(')');
@@ -402,8 +408,10 @@ impl Rewriter {
         }
     }
 
-    /// Chains separated by explicit operators / commas, within one paren scope.
-    fn seq(&mut self) -> String {
+    /// One comma-free argument: chains joined by explicit operators, stopping
+    /// at a top-level ',' (or ')' / end of input). Same operator handling as
+    /// `seq`, so `min(5 m / 2 s, …)` still groups the juxtaposed denominator.
+    fn arg(&mut self) -> String {
         let mut out = self.chain(false);
         loop {
             match self.peek() {
@@ -413,11 +421,6 @@ impl Rewriter {
                     self.pos += 1;
                     out.push_str(&self.chain(is_div));
                 }
-                Some(Tok::Comma) => {
-                    out.push(',');
-                    self.pos += 1;
-                    out.push_str(&self.chain(false));
-                }
                 Some(Tok::Other(c)) => {
                     out.push(*c);
                     self.pos += 1;
@@ -425,6 +428,39 @@ impl Rewriter {
                 }
                 _ => break,
             }
+        }
+        out
+    }
+
+    /// min/max are BINARY operators in both engines (exmex prio 3;
+    /// np.minimum/np.maximum). Fold 3+ arguments into left-nested binary calls
+    /// so `min(a,b,c)` becomes `min(min(a,b),c)` in BOTH engines. Returns the
+    /// INSIDE of the call — `unit` has already emitted `name(`. 1-2 arguments
+    /// pass through unchanged, which keeps preprocess idempotent.
+    fn variadic_args(&mut self, name: &str) -> String {
+        let mut args = vec![self.arg()];
+        while matches!(self.peek(), Some(Tok::Comma)) {
+            self.pos += 1;
+            args.push(self.arg());
+        }
+        if args.len() <= 2 {
+            return args.join(",");
+        }
+        let last = args.pop().unwrap();
+        let mut folded = args.remove(0);
+        for arg in args {
+            folded = format!("{name}({folded},{arg})");
+        }
+        format!("{folded},{last}")
+    }
+
+    /// Chains separated by explicit operators / commas, within one paren scope.
+    fn seq(&mut self) -> String {
+        let mut out = self.arg();
+        while matches!(self.peek(), Some(Tok::Comma)) {
+            out.push(',');
+            self.pos += 1;
+            out.push_str(&self.arg());
         }
         out
     }
@@ -771,8 +807,25 @@ impl MakeOperators<Quantity> for QuantityOpsFactory {
                         if !b.dim.is_zero() {
                             return Quantity::err("Exponent must be dimensionless");
                         }
+                        if !b.value.is_finite() {
+                            return Quantity::err("Exponent must be a finite number");
+                        }
                         if b.value.fract() != 0.0 {
-                            return Quantity::err("Exponent must be an integer");
+                            // Fractional powers keep Dim = [i8; 7]: only a
+                            // dimensionless base is allowed (use sqrt to halve
+                            // dimensioned units). Negative bases would give NaN
+                            // via powf, so reject them with a clear error.
+                            if !a.dim.is_zero() {
+                                return Quantity::err(
+                                    "Fractional exponents require a dimensionless base",
+                                );
+                            }
+                            if a.value < 0.0 {
+                                return Quantity::err(
+                                    "Fractional exponent of a negative base is not a real number",
+                                );
+                            }
+                            return Quantity::new(a.value.powf(b.value), Dim::ZERO);
                         }
                         let exp = b.value as i8;
                         let mut new_dim = a.dim;
@@ -1534,5 +1587,181 @@ mod tests {
         let r = eval_str("sqrt(4 N^2)");
         assert_eq!(r.value, 2.0);
         assert_eq!(r.dim, Dim::FORCE);
+    }
+
+    // ---- Step 9: fractional exponents (dimensionless) + variadic min/max ----
+
+    #[test]
+    fn fractional_power_dimensionless() {
+        assert_eq!(eval_str("4^0.5").value, 2.0);
+        assert!((eval_str("2^0.5").value - std::f64::consts::SQRT_2).abs() < 1e-12);
+        assert_eq!(eval_str("0^0.5").value, 0.0);
+        assert_eq!(eval_str("2.25^0.5").value, 1.5);
+        assert!(eval_str("4^0.5").dim.is_zero());
+    }
+
+    #[test]
+    fn fractional_power_with_binding() {
+        let r = eval_with("x^0.5", &[("x", q(9.0))]);
+        assert_eq!(r.value, 3.0);
+        assert!(r.dim.is_zero());
+        // Power still binds tighter than juxtaposition.
+        let s = eval_with("2 x^0.5", &[("x", q(4.0))]);
+        assert_eq!(s.value, 4.0);
+    }
+
+    #[test]
+    fn fractional_power_negative_exponent() {
+        assert!((eval_str("2^(-0.5)").value - 1.0 / std::f64::consts::SQRT_2).abs() < 1e-12);
+        assert_eq!(eval_str("4^(-0.5)").value, 0.5);
+    }
+
+    #[test]
+    fn fractional_power_cube_root_approx() {
+        // 1/3 is not exact in f64, so compare with a tolerance.
+        assert!((eval_str("8^(1/3)").value - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fractional_power_matches_sqrt() {
+        assert_eq!(eval_str("16^0.5").value, eval_str("sqrt(16)").value);
+        assert!((eval_str("2^0.5").value - eval_str("sqrt(2)").value).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fractional_power_dimensioned_base_errors() {
+        for expr in ["4 m^0.5", "(9 m^2)^0.5", "2 kg^0.5"] {
+            let r = eval_str(expr);
+            assert!(r.error.is_some(), "{expr} should error");
+            assert!(
+                r.error.unwrap().contains("dimensionless"),
+                "{expr} wrong error"
+            );
+        }
+    }
+
+    #[test]
+    fn fractional_power_negative_base_errors() {
+        for expr in ["(-1)^0.5", "(-8)^(1/3)"] {
+            let r = eval_str(expr);
+            assert!(r.error.is_some(), "{expr} should error");
+            assert!(r.error.unwrap().contains("negative"), "{expr} wrong error");
+        }
+    }
+
+    #[test]
+    fn integer_powers_unchanged() {
+        assert_eq!(eval_str("(-2)^3").value, -8.0);
+        assert_eq!(eval_str("(-2)^2").value, 4.0);
+        let a = eval_str("(3 m)^2");
+        assert_eq!(a.value, 9.0);
+        assert_eq!(a.dim, Dim::LENGTH * Dim::LENGTH);
+        let b = eval_str("2 m^3");
+        assert_eq!(b.value, 2.0);
+        assert_eq!(b.dim, Dim([0, 3, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn exponent_must_be_dimensionless_unchanged() {
+        let r = eval_str("2^(3 m)");
+        assert!(r.error.is_some());
+        assert!(r.error.unwrap().contains("Exponent must be dimensionless"));
+    }
+
+    #[test]
+    fn nonfinite_exponent_errors() {
+        for expr in ["2^(0/0)", "2^(1/0)"] {
+            let r = eval_str(expr);
+            assert!(r.error.is_some(), "{expr} should error");
+            assert!(r.error.unwrap().contains("finite"), "{expr} wrong error");
+        }
+    }
+
+    #[test]
+    fn preprocess_variadic_min_max() {
+        assert_eq!(preprocess("min(a,b,c)"), "min(min(a,b),c)");
+        assert_eq!(preprocess("max(a, b, c)"), "max(max(a,b),c)");
+        assert_eq!(preprocess("min(a,b,c,d)"), "min(min(min(a,b),c),d)");
+        assert_eq!(preprocess("min( a , b , c )"), "min(min(a,b),c)");
+        // 1-2 arguments are untouched.
+        assert_eq!(preprocess("min(a,b)"), "min(a,b)");
+        assert_eq!(preprocess("min(a)"), "min(a)");
+        assert_eq!(preprocess("min(2 m, 3 m)"), "min(2*m,3*m)");
+        // Nested calls expand recursively.
+        assert_eq!(
+            preprocess("min(a, max(b,c,d), e)"),
+            "min(min(a,max(max(b,c),d)),e)"
+        );
+    }
+
+    #[test]
+    fn preprocess_variadic_idempotent() {
+        for s in [
+            "min(a,b,c)",
+            "min(a,b,c,d)",
+            "min(a, max(b,c,d), e)",
+            "min(5 m / 2 s, 3 m, 1 m)",
+            "2 min(a,b,c)",
+            "min(min(a,b),c)",
+        ] {
+            let once = preprocess(s);
+            assert_eq!(preprocess(&once), once, "not idempotent for {s:?}");
+        }
+    }
+
+    #[test]
+    fn preprocess_variadic_with_juxtaposition() {
+        assert_eq!(preprocess("2 min(a,b,c)"), "2*min(min(a,b),c)");
+        assert_eq!(preprocess("min(a,b,c) m"), "min(min(a,b),c)*m");
+        assert_eq!(preprocess("min(a,b,c) / 2 s"), "min(min(a,b),c)/(2*s)");
+        // Division-wrapping still applies inside each argument.
+        assert_eq!(
+            preprocess("min(5 m / 2 s, 3 m, 1 m)"),
+            "min(min(5*m/(2*s),3*m),1*m)"
+        );
+    }
+
+    #[test]
+    fn preprocess_variadic_malformed_passthrough() {
+        // preprocess never panics on malformed variadic input; exmex rejects it.
+        assert_eq!(preprocess("min(a,b,"), "min(min(a,b),");
+        assert_eq!(preprocess("max(,)"), "max(,)");
+    }
+
+    #[test]
+    fn eval_variadic_min_max() {
+        assert_eq!(eval_str("min(3, 1, 2)").value, 1.0);
+        assert_eq!(eval_str("max(3, 1, 2)").value, 3.0);
+        assert_eq!(eval_str("min(5, 2, 8, 1, 9)").value, 1.0);
+        assert_eq!(eval_str("max(5, 2, 8, 1, 9)").value, 9.0);
+        let mn = eval_str("min(2 m, 3 m, 1 m)");
+        assert_eq!(mn.value, 1.0);
+        assert_eq!(mn.dim, Dim::LENGTH);
+        let mx = eval_str("max(2 m, 3 m, 1 m)");
+        assert_eq!(mx.value, 3.0);
+        assert_eq!(mx.dim, Dim::LENGTH);
+    }
+
+    #[test]
+    fn eval_variadic_mismatch_errors() {
+        assert!(eval_str("min(2 m, 3 s, 1 m)").error.is_some());
+        assert!(eval_str("max(1 m, 2 m, 3 s)").error.is_some());
+    }
+
+    #[test]
+    fn eval_variadic_with_expressions() {
+        assert_eq!(eval_str("min(2+3, 4, 1*2)").value, 2.0);
+        assert_eq!(eval_str("max(2^2, 3, 1)").value, 4.0);
+        // Fractional powers compose inside variadic calls.
+        assert_eq!(eval_str("min(4^0.5, 1, 3)").value, 1.0);
+        assert_eq!(eval_str("max(9^0.5, 2, 1)").value, 3.0);
+    }
+
+    #[test]
+    fn eval_variadic_in_juxtaposition() {
+        assert_eq!(eval_str("2 min(3, 1, 2)").value, 2.0);
+        let r = eval_str("min(3, 1, 2) m");
+        assert_eq!(r.value, 1.0);
+        assert_eq!(r.dim, Dim::LENGTH);
     }
 }
