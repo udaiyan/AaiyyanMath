@@ -107,6 +107,66 @@ pub fn generate_python(ws: &Worksheet) -> String {
     code.push_str("    h = (b - a) / n\n");
     code.push_str("    total = (h / 3) * (ys[0] + ys[-1] + 4 * np.sum(ys[1:-1:2]) + 2 * np.sum(ys[2:-2:2]))\n");
     code.push_str("    return _guard_scalar(\"integ\", total)\n\n");
+    // factorial: dimensionless non-negative integer <= 170 (f64 overflow limit).
+    // Scalars raise a clear error; arrays keep nan so matplotlib skips bad samples.
+    code.push_str("def _factorial(n):\n");
+    code.push_str("    if hasattr(n, \"dimensionality\") and dict(n.dimensionality):\n");
+    code.push_str("        raise ValueError(\"factorial requires a dimensionless argument\")\n");
+    code.push_str("    n = getattr(n, \"magnitude\", n)\n");
+    code.push_str("    def one(v):\n");
+    code.push_str("        v = float(v)\n");
+    code.push_str("        if not np.isfinite(v) or v < 0 or v != int(v) or v > 170:\n");
+    code.push_str("            return float(\"nan\")\n");
+    code.push_str("        return float(math.factorial(int(v)))\n");
+    code.push_str("    if np.ndim(n) == 0:\n");
+    code.push_str("        v = float(n)\n");
+    code.push_str("        if not np.isfinite(v) or v < 0 or v != int(v):\n");
+    code.push_str("            raise ValueError(\"factorial requires a non-negative integer\")\n");
+    code.push_str("        if v > 170:\n");
+    code.push_str(
+        "            raise ValueError(\"factorial overflow: argument must be <= 170\")\n",
+    );
+    code.push_str("        return float(math.factorial(int(v)))\n");
+    code.push_str(
+        "    return np.array([one(v) for v in np.ravel(n)], dtype=float).reshape(np.shape(n))\n\n",
+    );
+    // root: Newton with a numerical derivative, mirroring quantity::numerical_root.
+    // _nan=True (plot comprehensions) returns nan on failure instead of raising.
+    code.push_str("def _root(f, x0, h=1e-5, _nan=False):\n");
+    code.push_str("    try:\n");
+    code.push_str("        x = float(getattr(x0, \"magnitude\", x0))\n");
+    code.push_str("        def ev(v):\n");
+    code.push_str("            r = f(v)\n");
+    code.push_str("            return float(getattr(r, \"magnitude\", r))\n");
+    code.push_str("        fx = ev(x)\n");
+    code.push_str("        if not np.isfinite(fx):\n");
+    code.push_str("            raise ValueError(\"root is non-finite at the evaluation point - singular or overflow\")\n");
+    code.push_str("        if abs(fx) < 1e-10:\n");
+    code.push_str("            return x\n");
+    code.push_str("        for _ in range(100):\n");
+    code.push_str("            fx = ev(x)\n");
+    code.push_str("            if not np.isfinite(fx):\n");
+    code.push_str("                raise ValueError(\"root is non-finite at the evaluation point - singular or overflow\")\n");
+    code.push_str("            dfx = (ev(x + h) - ev(x - h)) / (2 * h)\n");
+    code.push_str("            if not np.isfinite(dfx) or dfx == 0.0:\n");
+    code.push_str("                raise ValueError(\"root cannot continue: derivative is zero or non-finite\")\n");
+    code.push_str("            nxt = x - fx / dfx\n");
+    code.push_str("            if not np.isfinite(nxt):\n");
+    code.push_str("                raise ValueError(\"root diverged to a non-finite value\")\n");
+    code.push_str("            step = abs(nxt - x)\n");
+    code.push_str("            x = nxt\n");
+    code.push_str("            if step < 1e-12 * (1.0 + abs(x)):\n");
+    code.push_str("                fnext = ev(x)\n");
+    code.push_str("                if np.isfinite(fnext) and abs(fnext) < 1e-8:\n");
+    code.push_str("                    return x\n");
+    code.push_str(
+        "                raise ValueError(\"root did not converge within 100 iterations\")\n",
+    );
+    code.push_str("        raise ValueError(\"root did not converge within 100 iterations\")\n");
+    code.push_str("    except (ValueError, ZeroDivisionError, OverflowError, TypeError):\n");
+    code.push_str("        if _nan:\n");
+    code.push_str("            return float(\"nan\")\n");
+    code.push_str("        raise\n\n");
 
     for (i, region) in ws.regions.iter().enumerate() {
         match region {
@@ -177,97 +237,20 @@ fn to_python(expr: &str) -> String {
 }
 
 /// `plot_var` is Some(var) when generating a plot region: deriv then evaluates
-/// at the linspace array itself instead of the variable's bound value.
+/// at the linspace array itself instead of the variable's bound value, and root
+/// is expanded into a per-sample comprehension over that variable.
 fn to_python_ctx(expr: &str, plot_var: Option<&str>) -> String {
-    let mut s = preprocess(expr);
+    // Expand calculus with RAW (preprocessed) bodies, then convert `^` and map
+    // functions exactly ONCE. Converting bodies recursively AND re-mapping the
+    // whole string would double-prefix already-converted names (np.np.sin).
+    let mut s = expand_calculus_calls(&preprocess(expr), plot_var);
 
-    // 1. Expand deriv and integ to the generated helpers.
-    let mut out = String::new();
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let current: String = chars[i..].iter().take(6).collect();
-        if current == "deriv(" {
-            let start = i + 6;
-            let mut depth = 1;
-            let mut end = start;
-            for (j, &ch) in chars.iter().enumerate().skip(start) {
-                if ch == '(' {
-                    depth += 1;
-                }
-                if ch == ')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = j;
-                        break;
-                    }
-                }
-            }
-            let inner: String = chars[start..end].iter().collect();
-            let parts = split_top_level(&inner, ',')
-                .iter()
-                .map(|s| s.trim())
-                .collect::<Vec<_>>();
-            if parts.len() == 2 {
-                let var = parts[1];
-                let at = if plot_var == Some(var) {
-                    var.to_string()
-                } else {
-                    format!("globals().get(\"{}\", 0.0)", var)
-                };
-                out.push_str(&format!(
-                    "_deriv(lambda {}: {}, {})",
-                    var,
-                    to_python_ctx(parts[0], plot_var),
-                    at
-                ));
-                i = end + 1;
-                continue;
-            }
-        } else if current == "integ(" {
-            let start = i + 6;
-            let mut depth = 1;
-            let mut end = start;
-            for (j, &ch) in chars.iter().enumerate().skip(start) {
-                if ch == '(' {
-                    depth += 1;
-                }
-                if ch == ')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = j;
-                        break;
-                    }
-                }
-            }
-            let inner: String = chars[start..end].iter().collect();
-            let parts = split_top_level(&inner, ',')
-                .iter()
-                .map(|s| s.trim())
-                .collect::<Vec<_>>();
-            if parts.len() == 4 {
-                out.push_str(&format!(
-                    "_integ(lambda {}: {}, {}, {})",
-                    parts[1],
-                    to_python_ctx(parts[0], plot_var),
-                    parts[2],
-                    parts[3]
-                ));
-                i = end + 1;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    s = out;
-
-    // 2. Convert `^` to `**`
+    // Convert `^` to `**`
     s = s.replace("^", "**");
 
-    // 3. Map standard functions
+    // Map standard functions
     let re = Regex::new(
-        r"\b(sin|cos|tan|asin|acos|atan|sinh|cosh|tanh|ln|log|exp|sqrt|abs|floor|ceil|round|min|max)\(",
+        r"\b(sin|cos|tan|asin|acos|atan2|atan|sinh|cosh|tanh|ln|log|exp|sqrt|abs|floor|ceil|round|min|max|mod|factorial)\(",
     )
         .unwrap();
     s = re
@@ -280,6 +263,7 @@ fn to_python_ctx(expr: &str, plot_var: Option<&str>) -> String {
                 "asin" => "np.arcsin",
                 "acos" => "np.arccos",
                 "atan" => "np.arctan",
+                "atan2" => "np.arctan2",
                 "sinh" => "np.sinh",
                 "cosh" => "np.cosh",
                 "tanh" => "np.tanh",
@@ -293,6 +277,8 @@ fn to_python_ctx(expr: &str, plot_var: Option<&str>) -> String {
                 "round" => "np.round",
                 "min" => "np.minimum",
                 "max" => "np.maximum",
+                "mod" => "np.mod",
+                "factorial" => "_factorial",
                 _ => func,
             };
             format!("{}(", py_func)
@@ -300,6 +286,98 @@ fn to_python_ctx(expr: &str, plot_var: Option<&str>) -> String {
         .to_string();
 
     s
+}
+
+/// Replace deriv/integ/root calls with the generated helpers, leaving their
+/// bodies RAW (preprocessed but not yet `^`/function-converted) so the single
+/// conversion pass in `to_python_ctx` handles everything uniformly. Recurses
+/// for nested calculus. `root` in a plot becomes a per-sample comprehension so
+/// each sample solves independently (matching Rust's per-sample expansion).
+fn expand_calculus_calls(s: &str, plot_var: Option<&str>) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let six: String = chars[i..].iter().take(6).collect();
+        let five: String = chars[i..].iter().take(5).collect();
+        let (name, open_len) = if six == "deriv(" {
+            ("deriv", 6usize)
+        } else if six == "integ(" {
+            ("integ", 6)
+        } else if five == "root(" {
+            ("root", 5)
+        } else {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        };
+        let start = i + open_len;
+        let mut depth = 1;
+        let mut end = start;
+        for (j, &ch) in chars.iter().enumerate().skip(start) {
+            if ch == '(' {
+                depth += 1;
+            }
+            if ch == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    end = j;
+                    break;
+                }
+            }
+        }
+        let inner: String = chars[start..end].iter().collect();
+        let parts = split_top_level(&inner, ',')
+            .iter()
+            .map(|s| s.trim())
+            .collect::<Vec<_>>();
+        let replacement = match name {
+            "deriv" if parts.len() == 2 => {
+                let var = parts[1];
+                let at = if plot_var == Some(var) {
+                    var.to_string()
+                } else {
+                    format!("globals().get(\"{}\", 0.0)", var)
+                };
+                Some(format!(
+                    "_deriv(lambda {}: {}, {})",
+                    var,
+                    expand_calculus_calls(parts[0], plot_var),
+                    at
+                ))
+            }
+            "integ" if parts.len() == 4 => Some(format!(
+                "_integ(lambda {}: {}, {}, {})",
+                parts[1],
+                expand_calculus_calls(parts[0], plot_var),
+                parts[2],
+                parts[3]
+            )),
+            "root" if parts.len() == 3 => {
+                let var = parts[1];
+                let body = expand_calculus_calls(parts[0], plot_var);
+                let guess = parts[2];
+                if let Some(pv) = plot_var {
+                    Some(format!(
+                        "np.array([_root(lambda {}: {}, {}, _nan=True) for {} in {}])",
+                        var, body, guess, pv, pv
+                    ))
+                } else {
+                    Some(format!("_root(lambda {}: {}, {})", var, body, guess))
+                }
+            }
+            _ => None,
+        };
+        if let Some(rep) = replacement {
+            out.push_str(&rep);
+            i = end + 1;
+        } else {
+            // Wrong arg count: leave the text; Python errors like Rust does.
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -739,5 +817,89 @@ mod tests {
             to_python_ctx("max(x, 0, 1)", Some("x")),
             "np.maximum(np.maximum(x,0),1)"
         );
+    }
+
+    // ---- Step 10: atan2 / mod / factorial / root codegen ----
+
+    #[test]
+    fn atan2_mod_factorial_codegen() {
+        assert_eq!(to_python("atan2(y, x)"), "np.arctan2(y,x)");
+        assert_eq!(to_python("mod(a, b)"), "np.mod(a,b)");
+        assert_eq!(to_python("factorial(n)"), "_factorial(n)");
+        assert_eq!(to_python("factorial(5)"), "_factorial(5)");
+    }
+
+    #[test]
+    fn root_codegen() {
+        assert_eq!(
+            to_python("root(x^2 - 4, x, 1)"),
+            "_root(lambda x: x**2-4, 1)"
+        );
+        assert_eq!(
+            to_python("root(sin(x), x, 3)"),
+            "_root(lambda x: np.sin(x), 3)"
+        );
+        assert_eq!(
+            to_python("2 root(x^2-4, x, 1)"),
+            "2*_root(lambda x: x**2-4, 1)"
+        );
+    }
+
+    #[test]
+    fn root_plot_codegen() {
+        // Per-sample comprehension over the plot variable; failures become nan.
+        assert_eq!(
+            to_python_ctx("root(x^2 - t, x, 1)", Some("t")),
+            "np.array([_root(lambda x: x**2-t, 1, _nan=True) for t in t])"
+        );
+    }
+
+    #[test]
+    fn deriv_function_body_not_double_prefixed() {
+        // Regression: calculus bodies are expanded raw and converted once, so
+        // a trig body is not double-prefixed to np.np.sin.
+        assert_eq!(
+            to_python("deriv(sin(x), x)"),
+            "_deriv(lambda x: np.sin(x), globals().get(\"x\", 0.0))"
+        );
+        assert_eq!(
+            to_python("integ(cos(x), x, 0, 1)"),
+            "_integ(lambda x: np.cos(x), 0, 1)"
+        );
+    }
+
+    #[test]
+    fn header_has_root_and_factorial_helpers() {
+        let code = generate_python(&make_math_ws("a", "1"));
+        assert!(code.contains("def _root(f, x0, h=1e-5, _nan=False):"));
+        assert!(code.contains("def _factorial(n):"));
+        assert!(code.contains("root did not converge within 100 iterations"));
+        assert!(code.contains("factorial requires a non-negative integer"));
+        assert!(!code.contains("scipy"));
+    }
+
+    #[test]
+    fn root_and_factorial_names_reserved() {
+        assert!(crate::label::validate_identifier("_root").is_err());
+        assert!(crate::label::validate_identifier("_factorial").is_err());
+        for label in ["_root", "_factorial"] {
+            let code = generate_python(&make_math_ws(label, "1"));
+            assert!(code.contains("# Skipped math region 1: invalid label"));
+        }
+    }
+
+    #[test]
+    fn root_region_generates() {
+        let ws = make_math_ws("sol", "root(x^2 - 4, x, 1)");
+        let code = generate_python(&ws);
+        assert!(code.contains("sol = _root(lambda x: x**2-4, 1)"));
+        assert!(code.contains("print('sol =', sol)"));
+    }
+
+    #[test]
+    fn mod_factorial_juxtaposition_codegen() {
+        assert_eq!(to_python("mod(7 m, 3 m)"), "np.mod(7*m,3*m)");
+        assert_eq!(to_python("2 atan2(1, 1)"), "2*np.arctan2(1,1)");
+        assert_eq!(to_python("3 factorial(4)"), "3*_factorial(4)");
     }
 }

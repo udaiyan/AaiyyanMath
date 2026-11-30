@@ -46,7 +46,13 @@ dimensionless arguments.
 - Implicit multiplication (`5 m`, `2(x)`, `3 sin(x)`) binds **tighter than `*` and `/`**
   (Mathcad semantics); powers bind tighter still. `ms` is one unit (milliseconds),
   `m s` is metres·seconds.
-- Integer powers (`x^2`), `sqrt` halves dimensions, `min`/`max` require matching dims.
+- Integer powers (`x^2`) scale dimensions. Fractional powers (`x^0.5`) work on
+  **dimensionless** bases only — a dimensioned base (use `sqrt` to halve units) or a
+  negative base gives a clear error. `min`/`max` take **2 or more** arguments with
+  matching dims; `min(a,b,c)` folds to nested binary calls in both engines.
+- More functions: `atan2(y, x)` (dimensionless), `mod(a, b)` (matching dims, floor /
+  Python sign convention), `factorial(n)` (dimensionless non-negative integer ≤ 170),
+  and `root(f, x, guess)` — a numerical Newton solver (see Calculus).
 
 ```text
 v := 5 m / 2 s        →  2.5 m·s^-1      (juxtaposition groups: 5m / (2s))
@@ -54,6 +60,9 @@ v := 5 m / (2 s)      →  2.5 m·s^-1      (parentheses still work)
 half := 1 / 2 m       →  0.5 m^-1        (1 / (2m), not (1/2)·m)
 area := 2 m^2         →  2 m^2           (power binds tighter: 2·(m^2))
 force := 2 kg * 3 m / s^2 → 6 N          (matching derived dims render as N, J, W…)
+root2 := 2^0.5        →  1.4142…         (fractional power, dimensionless base)
+least := min(3 m, 1 m, 2 m) → 1 m        (variadic min/max, matching dims)
+sol := root(x^2 - 4, x, 1) → 2           (numerical root, Newton from guess 1)
 bad := 2 + 3 m        →  Dimension mismatch
 ```
 
@@ -65,8 +74,12 @@ The Python pane shares the same preprocessor, so generated scripts evaluate iden
 - `deriv(expr, var)` — central difference (h = 1e-5), evaluated at `var`'s current
   binding (0 if unbound).
 - `integ(expr, var, a, b)` — composite Simpson, 1000 slices; bounds may be expressions.
+- `root(f, x, guess)` — Newton's method with a numerical derivative (h = 1e-5),
+  100-iteration cap; a clear error on divergence / non-convergence. The result is
+  dimensionless.
 - In **plots**, calculus is expanded per sample, so `deriv(x^2, x)` draws `2x` across
-  the axis range.
+  the axis range and `root(x^2 - t, x, 1)` draws `sqrt(t)`; samples with no real root
+  are skipped.
 
 ## Python pane
 
@@ -74,8 +87,8 @@ The right panel generates a standalone script (numpy + pint + matplotlib, headle
 Agg) mirroring the worksheet: comments for text regions, assignments + prints for
 math, `savefig` PNGs for plots. ▶ Run executes it in a subprocess (30 s timeout,
 cancel button); stdout/stderr and the rendered plots appear inline. Calculus maps
-to generated `_deriv`/`_integ` helpers — no scipy needed, and plot expressions
-evaluate over the whole linspace.
+to generated `_deriv`/`_integ`/`_root` helpers and factorial to `_factorial` — no
+scipy needed, and plot expressions evaluate over the whole linspace.
 
 - **📋 Copy** puts the generated script on the clipboard; **⬇ Export .py** writes it
   to `aaiyyanmath_export.py` in the working directory (gitignored).
@@ -129,7 +142,6 @@ CI (GitHub Actions) runs tests on Ubuntu + Windows; fmt/clippy are gating.
 
 ## Roadmap
 
-- Fractional exponents, variadic min/max, `atan2`/`mod`/`factorial`, `root(f, x, guess)`
 - Range variables, vectors, matrices
 - Symbolic CAS (Symbolica) with the numerical engine as fallback
 - 2D WYSIWYG equation editing, real file dialogs, undo/redo

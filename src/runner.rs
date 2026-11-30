@@ -462,7 +462,13 @@ mod tests {
             return;
         };
         let dir = test_dir("exit3");
-        let script = write_script(&dir, "import sys\nsys.stderr.write('boomn')\nsys.exit(3)\n");
+        // NOTE: 'boom\\n' — the doubled backslash is required so the generated
+        // Python source contains the escape \n INSIDE its string literal. A
+        // single \n here would emit a raw newline and break the Python string.
+        let script = write_script(
+            &dir,
+            "import sys\nsys.stderr.write('boom\\n')\nsys.exit(3)\n",
+        );
         let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
         assert!(!outcome.success);
         assert_eq!(outcome.exit_code, Some(3));
@@ -701,6 +707,122 @@ mod tests {
             outcome.problem, outcome.stderr
         );
         assert!(dir.join("plot_1.png").exists(), "PNG not saved");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- Step 10: cross-engine root / atan2 / mod / factorial (gated) ----
+
+    #[test]
+    fn root_converges_cross_engine() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("RootConverge");
+        ws.regions = vec![Region::Math(Expression::new("r", "root(x^2 - 4, x, 1)"))];
+        ws.evaluate_all();
+        // Rust engine agrees.
+        let rb = ws.bindings.get("r").expect("rust root binding");
+        assert!((rb.value - 2.0).abs() < 1e-6, "rust: {}", rb.value);
+        // Python engine agrees.
+        let dir = test_dir("root_ok");
+        let script = write_script(&dir, &generate_python(&ws));
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        assert!(
+            outcome.success,
+            "problem: {:?}\nstderr: {}",
+            outcome.problem, outcome.stderr
+        );
+        assert!(
+            outcome.stdout.contains("r = 2"),
+            "stdout: {}",
+            outcome.stdout
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_nonconvergence_fails_cleanly() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("RootNoConv");
+        ws.regions = vec![Region::Math(Expression::new(
+            "r",
+            "root(x^3 - 2*x + 2, x, 0)",
+        ))];
+        let dir = test_dir("root_noconv");
+        let script = write_script(&dir, &generate_python(&ws));
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        assert!(!outcome.success, "stdout: {}", outcome.stdout);
+        assert!(
+            outcome.stderr.contains("converge"),
+            "stderr: {}",
+            outcome.stderr
+        );
+        assert!(
+            outcome.stderr.contains("ValueError"),
+            "stderr: {}",
+            outcome.stderr
+        );
+        assert!(outcome.problem.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scalar_functions_cross_engine() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("ScalarFns");
+        ws.regions = vec![
+            Region::Math(Expression::new("ang", "atan2(1, 1)")),
+            Region::Math(Expression::new("rem", "mod(-7, 3)")),
+            Region::Math(Expression::new("fact", "factorial(5)")),
+        ];
+        ws.evaluate_all();
+        assert!(
+            (ws.bindings.get("ang").unwrap().value - std::f64::consts::FRAC_PI_4).abs() < 1e-12
+        );
+        assert_eq!(ws.bindings.get("rem").unwrap().value, 2.0);
+        assert_eq!(ws.bindings.get("fact").unwrap().value, 120.0);
+        let dir = test_dir("scalar_fns");
+        let script = write_script(&dir, &generate_python(&ws));
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        assert!(
+            outcome.success,
+            "problem: {:?}\nstderr: {}",
+            outcome.problem, outcome.stderr
+        );
+        assert!(
+            outcome.stdout.contains("ang = 0.785398"),
+            "stdout: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("rem = 2"),
+            "stdout: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("fact = 120"),
+            "stdout: {}",
+            outcome.stdout
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -251,12 +251,36 @@ impl FromStr for Quantity {
 }
 
 /// Functions whose name followed by `(` is application, not juxtaposition.
-/// `deriv`/`integ` are expanded later by `expand_calculus`. `min`/`max` are
-/// binary operators in both engines, so 3+ arguments are folded into nested
-/// binary calls by `Rewriter::variadic_args`.
+/// `deriv`/`integ`/`root` are expanded later by `expand_calculus`. `min`/`max`
+/// are binary operators in both engines, so 3+ arguments are folded into nested
+/// binary calls by `Rewriter::variadic_args`. `atan2`/`mod` are binary and
+/// `factorial` unary exmex operators.
 const FUNCTIONS: &[&str] = &[
-    "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "ln", "log", "exp",
-    "sqrt", "abs", "min", "max", "floor", "ceil", "round", "deriv", "integ",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "sinh",
+    "cosh",
+    "tanh",
+    "ln",
+    "log",
+    "exp",
+    "sqrt",
+    "abs",
+    "min",
+    "max",
+    "floor",
+    "ceil",
+    "round",
+    "mod",
+    "factorial",
+    "deriv",
+    "integ",
+    "root",
 ];
 
 #[derive(Clone)]
@@ -680,6 +704,60 @@ pub fn numerical_integral(
     Quantity::new(integral_value, inner_dim)
 }
 
+/// Numerical root of `expr` (in `var`) near `guess`, via Newton's method with a
+/// central-difference derivative. The solver variable is dimensionless, so the
+/// result is dimensionless. Convergence requires a tiny step AND a small
+/// residual — a residual-only test would accept asymptotic "false roots" like
+/// 1/x -> 0 at infinity. Clear errors on divergence / non-convergence.
+pub fn numerical_root(
+    expr: &str,
+    var: &str,
+    guess: f64,
+    bindings: &HashMap<String, Quantity>,
+) -> Quantity {
+    let h = 1e-5;
+    let eval_at = |x: f64| -> f64 {
+        let mut local_bindings = bindings.clone();
+        local_bindings.insert(var.to_string(), Quantity::new(x, Dim::ZERO));
+        evaluate_single_expr(expr, &local_bindings)
+            .map(|q| q.value)
+            .unwrap_or(f64::NAN)
+    };
+
+    let mut x = guess;
+    let f0 = eval_at(x);
+    if !f0.is_finite() {
+        return Quantity::err("root hit a non-finite value while iterating");
+    }
+    if f0.abs() < 1e-10 {
+        return Quantity::new(x, Dim::ZERO);
+    }
+    for _ in 0..100 {
+        let fx = eval_at(x);
+        if !fx.is_finite() {
+            return Quantity::err("root hit a non-finite value while iterating");
+        }
+        let dfx = (eval_at(x + h) - eval_at(x - h)) / (2.0 * h);
+        if !dfx.is_finite() || dfx == 0.0 {
+            return Quantity::err("root cannot continue: derivative is zero or non-finite");
+        }
+        let next = x - fx / dfx;
+        if !next.is_finite() {
+            return Quantity::err("root diverged to a non-finite value");
+        }
+        let step = (next - x).abs();
+        x = next;
+        if step < 1e-12 * (1.0 + x.abs()) {
+            let fnext = eval_at(x);
+            if fnext.is_finite() && fnext.abs() < 1e-8 {
+                return Quantity::new(x, Dim::ZERO);
+            }
+            return Quantity::err("root did not converge within 100 iterations");
+        }
+    }
+    Quantity::err("root did not converge within 100 iterations")
+}
+
 fn format_f64(val: f64) -> String {
     let s = format!("{:.10}", val);
     let s = s.trim_end_matches('0').trim_end_matches('.');
@@ -749,6 +827,22 @@ pub fn expand_calculus(
                 changed = true;
             } else {
                 return Err("integ requires (expr, var, a, b)".to_string());
+            }
+        } else if let Some((start, end)) = find_func_call(&processed, "root") {
+            let inner = &processed[start + 5..end];
+            let parts = split_top_level(inner, ',');
+            if parts.len() == 3 {
+                let expr_str = parts[0].trim();
+                let var = parts[1].trim();
+                let guess = evaluate_single_expr(parts[2].trim(), bindings)
+                    .map(|q| q.value)
+                    .ok_or_else(|| "Invalid root guess".to_string())?;
+                let val = numerical_root(expr_str, var, guess, bindings);
+                let replacement = calculus_replacement("root", inner, val)?;
+                processed.replace_range(start..=end, &replacement);
+                changed = true;
+            } else {
+                return Err("root requires (expr, var, guess)".to_string());
             }
         }
 
@@ -936,6 +1030,26 @@ impl MakeOperators<Quantity> for QuantityOpsFactory {
                 }
                 Quantity::new(a.value.sqrt(), new_dim)
             }),
+            Operator::make_unary("factorial", |a| {
+                if let Some(e) = a.error {
+                    return Quantity::err(e);
+                }
+                if !a.dim.is_zero() {
+                    return Quantity::err("factorial requires a dimensionless argument");
+                }
+                if !a.value.is_finite() || a.value < 0.0 || a.value.fract() != 0.0 {
+                    return Quantity::err("factorial requires a non-negative integer");
+                }
+                if a.value > 170.0 {
+                    return Quantity::err("factorial overflow: argument must be <= 170");
+                }
+                let n = a.value as u32;
+                let mut acc = 1.0;
+                for k in 2..=n {
+                    acc *= k as f64;
+                }
+                Quantity::new(acc, Dim::ZERO)
+            }),
             Operator::make_bin(
                 "min",
                 BinOp {
@@ -974,6 +1088,56 @@ impl MakeOperators<Quantity> for QuantityOpsFactory {
                     },
                     prio: 3,
                     is_commutative: true,
+                },
+            ),
+            Operator::make_bin(
+                "atan2",
+                BinOp {
+                    apply: |a, b| {
+                        if let Some(e) = a.error {
+                            return Quantity::err(e);
+                        }
+                        if let Some(e) = b.error {
+                            return Quantity::err(e);
+                        }
+                        if !a.dim.is_zero() || !b.dim.is_zero() {
+                            return Quantity::err("atan2 requires dimensionless arguments");
+                        }
+                        Quantity::new(a.value.atan2(b.value), Dim::ZERO)
+                    },
+                    prio: 3,
+                    is_commutative: false,
+                },
+            ),
+            Operator::make_bin(
+                "mod",
+                BinOp {
+                    apply: |a, b| {
+                        if let Some(e) = a.error {
+                            return Quantity::err(e);
+                        }
+                        if let Some(e) = b.error {
+                            return Quantity::err(e);
+                        }
+                        if a.dim != b.dim {
+                            return Quantity::err("mod requires matching dimensions");
+                        }
+                        if b.value == 0.0 {
+                            return Quantity::err("mod requires a non-zero divisor");
+                        }
+                        // Floor modulo (sign of the divisor) to match Python /
+                        // np.mod, not Rust's truncated `%`. Adjust fmod once.
+                        let rem = a.value % b.value;
+                        let r = if rem != 0.0 && (rem < 0.0) != (b.value < 0.0) {
+                            rem + b.value
+                        } else {
+                            rem
+                        };
+                        let r = if r == 0.0 { 0.0 } else { r }; // normalize -0.0
+                        Quantity::new(r, a.dim)
+                    },
+                    prio: 3,
+                    is_commutative: false,
                 },
             ),
         ]
@@ -1763,5 +1927,162 @@ mod tests {
         let r = eval_str("min(3, 1, 2) m");
         assert_eq!(r.value, 1.0);
         assert_eq!(r.dim, Dim::LENGTH);
+    }
+
+    // ---- Step 10: atan2 / mod / factorial / root ----
+
+    #[test]
+    fn atan2_values() {
+        assert!((eval_str("atan2(1, 1)").value - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+        assert!((eval_str("atan2(1, 0)").value - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!((eval_str("atan2(0, -1)").value - std::f64::consts::PI).abs() < 1e-12);
+        assert!(
+            (eval_str("atan2(-1, -1)").value + 3.0 * std::f64::consts::FRAC_PI_4).abs() < 1e-12
+        );
+        assert!(eval_str("atan2(1, 1)").dim.is_zero());
+    }
+
+    #[test]
+    fn atan2_dimensioned_errors() {
+        for expr in ["atan2(1 m, 1)", "atan2(1, 1 s)"] {
+            let r = eval_str(expr);
+            assert!(r.error.is_some(), "{expr}");
+            assert!(r.error.unwrap().contains("dimensionless"), "{expr}");
+        }
+    }
+
+    #[test]
+    fn mod_floor_semantics() {
+        // Floor modulo (sign of divisor) matches Python / np.mod.
+        assert_eq!(eval_str("mod(7, 3)").value, 1.0);
+        assert_eq!(eval_str("mod(-7, 3)").value, 2.0);
+        assert_eq!(eval_str("mod(7, -3)").value, -2.0);
+        assert_eq!(eval_str("mod(-7, -3)").value, -1.0);
+        assert_eq!(eval_str("mod(6, 3)").value, 0.0);
+        // -0.0 is normalized so it displays as "0", matching np.mod.
+        assert_eq!(eval_str("mod(-6, 3)").to_string(), "0");
+    }
+
+    #[test]
+    fn mod_matching_dims() {
+        let r = eval_str("mod(7 m, 3 m)");
+        assert_eq!(r.value, 1.0);
+        assert_eq!(r.dim, Dim::LENGTH);
+        let s = eval_str("mod(10 m, 3 m)");
+        assert_eq!(s.value, 1.0);
+        assert_eq!(s.dim, Dim::LENGTH);
+    }
+
+    #[test]
+    fn mod_dimension_mismatch() {
+        let r = eval_str("mod(7 m, 3 s)");
+        assert!(r.error.is_some());
+        assert!(r.error.unwrap().contains("matching"));
+    }
+
+    #[test]
+    fn mod_zero_divisor() {
+        let r = eval_str("mod(5, 0)");
+        assert!(r.error.is_some());
+        assert!(r.error.unwrap().contains("non-zero"));
+    }
+
+    #[test]
+    fn factorial_values() {
+        assert_eq!(eval_str("factorial(0)").value, 1.0);
+        assert_eq!(eval_str("factorial(1)").value, 1.0);
+        assert_eq!(eval_str("factorial(5)").value, 120.0);
+        assert_eq!(eval_str("factorial(10)").value, 3628800.0);
+        assert!((eval_str("factorial(20)").value - 2.43290200817664e18).abs() < 1e6);
+        assert!(eval_str("factorial(5)").dim.is_zero());
+    }
+
+    #[test]
+    fn factorial_170_finite() {
+        let f = eval_str("factorial(170)");
+        assert!(f.error.is_none());
+        assert!(f.value.is_finite());
+        assert!(f.value > 0.0);
+    }
+
+    #[test]
+    fn factorial_errors() {
+        for (expr, msg) in [
+            ("factorial(-1)", "non-negative"),
+            ("factorial(2.5)", "non-negative"),
+            ("factorial(171)", "overflow"),
+            ("factorial(3 m)", "dimensionless"),
+        ] {
+            let r = eval_str(expr);
+            assert!(r.error.is_some(), "{expr}");
+            assert!(r.error.unwrap().contains(msg), "{expr}");
+        }
+    }
+
+    #[test]
+    fn root_converges_quadratic() {
+        assert!((eval_str("root(x^2 - 4, x, 1)").value - 2.0).abs() < 1e-6);
+        assert!((eval_str("root(x^2 - 2, x, 1)").value - std::f64::consts::SQRT_2).abs() < 1e-6);
+        assert!(eval_str("root(x^2 - 4, x, 1)").dim.is_zero());
+    }
+
+    #[test]
+    fn root_converges_transcendental() {
+        assert!((eval_str("root(sin(x), x, 3)").value - std::f64::consts::PI).abs() < 1e-6);
+        assert!((eval_str("root(cos(x), x, 1)").value - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn root_guess_is_root() {
+        assert!((eval_str("root(x^2 - 4, x, 2)").value - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn root_double_root() {
+        assert!(eval_str("root(x^2, x, 1)").value.abs() < 1e-6);
+    }
+
+    #[test]
+    fn root_with_binding() {
+        let r = eval_with("root(x^2 - t, x, 1)", &[("t", q(9.0))]);
+        assert!((r.value - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn root_nonconvergence_error() {
+        // x^3 - 2x + 2 from 0 cycles 0 -> 1 -> 0 under Newton: never converges.
+        let err = expand_calculus("root(x^3 - 2*x + 2, x, 0)", &binds_with(&[]))
+            .expect_err("expected non-convergence");
+        assert!(err.contains("converge"), "got: {err}");
+        assert!(err.contains("root"), "got: {err}");
+    }
+
+    #[test]
+    fn root_no_real_root_error() {
+        for expr in ["root(x^2 + 1, x, 1)", "root(1/x, x, 1)"] {
+            let err = expand_calculus(expr, &binds_with(&[])).expect_err("expected error");
+            assert!(err.contains("root"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn root_wrong_args_and_substitution() {
+        let err = expand_calculus("root(x^2 - 4, x)", &binds_with(&[])).expect_err("wrong args");
+        assert!(
+            err.contains("root requires (expr, var, guess)"),
+            "got: {err}"
+        );
+        let ok = expand_calculus("root(x^2 - 4, x, 1)", &binds_with(&[])).unwrap();
+        assert_eq!(ok, "(2)");
+    }
+
+    #[test]
+    fn new_functions_are_application() {
+        // New names must be treated as application, not juxtaposition.
+        assert_eq!(preprocess("atan2(y, x)"), "atan2(y,x)");
+        assert_eq!(preprocess("mod(a, b)"), "mod(a,b)");
+        assert_eq!(preprocess("factorial(n)"), "factorial(n)");
+        assert_eq!(preprocess("root(x^2, x, 1)"), "root(x^2,x,1)");
+        assert_eq!(preprocess("2 factorial(3)"), "2*factorial(3)");
     }
 }

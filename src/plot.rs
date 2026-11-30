@@ -117,11 +117,14 @@ impl PlotPane {
             local_bindings.entry(name.to_string()).or_insert(q);
         }
 
-        // deriv/integ results depend on the CURRENT value of the plot variable,
-        // so calculus must be expanded per sample with the variable bound to that
-        // sample. Without calculus, keep the fast path: parse once, eval per sample.
+        // deriv/integ/root results depend on the CURRENT value of the plot
+        // variable, so calculus must be expanded per sample with the variable
+        // bound to that sample. Without calculus, keep the fast path: parse
+        // once, eval per sample.
         let preprocessed = crate::quantity::preprocess(&key.expr);
-        let has_calculus = preprocessed.contains("deriv(") || preprocessed.contains("integ(");
+        let has_calculus = preprocessed.contains("deriv(")
+            || preprocessed.contains("integ(")
+            || preprocessed.contains("root(");
 
         let cached: Option<FlatEx<Quantity, QuantityOpsFactory>> = if has_calculus {
             None
@@ -373,5 +376,45 @@ mod tests {
         p.rebuild(&key);
         assert!(p.points.is_empty());
         assert!(p.error.as_ref().unwrap().contains("non-finite"));
+    }
+
+    // ---- Step 10: root expands per sample like deriv/integ ----
+
+    #[test]
+    fn plot_root_constant() {
+        let mut p = PlotPane::default();
+        // Solver var x shadows the axis var x: the root is 2 at every sample.
+        let key = make_key("root(x^2 - 4, x, 1)", 0.0, 10.0, 5, &[]);
+        p.rebuild(&key);
+        assert!(p.error.is_none(), "got: {:?}", p.error);
+        assert_eq!(p.points.len(), 5);
+        for pt in &p.points {
+            assert!((pt[1] - 2.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn plot_root_per_sample_parameter() {
+        let mut p = PlotPane::default();
+        // Axis var t parametrizes the equation; root(x^2 - t) = sqrt(t).
+        let mut key = make_key("root(x^2 - t, x, 1)", 1.0, 9.0, 3, &[]);
+        key.var = "t".to_owned();
+        p.rebuild(&key);
+        assert!(p.error.is_none(), "got: {:?}", p.error);
+        assert_eq!(p.points.len(), 3);
+        assert!((p.points[0][1] - 1.0).abs() < 1e-6);
+        assert!((p.points[1][1] - 5.0_f64.sqrt()).abs() < 1e-6);
+        assert!((p.points[2][1] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn plot_root_skips_no_real_samples() {
+        let mut p = PlotPane::default();
+        // t = -4, -2 have no real root and are skipped; t = 0, 2, 4 survive.
+        let mut key = make_key("root(x^2 - t, x, 1)", -4.0, 4.0, 5, &[]);
+        key.var = "t".to_owned();
+        p.rebuild(&key);
+        assert_eq!(p.points.len(), 3);
+        assert!(p.error.is_none(), "got: {:?}", p.error);
     }
 }

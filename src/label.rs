@@ -28,6 +28,8 @@ pub const RESERVED_SCRIPT_NAMES: &[&str] = &[
     "_deriv",
     "_integ",
     "_guard_scalar",
+    "_root",
+    "_factorial",
 ];
 
 /// A non-empty, Python-safe identifier.
@@ -215,5 +217,15 @@ mod tests {
         assert!(is_valid_label("good_name"));
         assert!(!is_valid_label("bad name"));
         assert!(!is_valid_label("for"));
+    }
+
+    // ---- Step 10: new script helpers are reserved ----
+
+    #[test]
+    fn step10_script_helpers_are_reserved() {
+        for name in ["_root", "_factorial"] {
+            assert!(validate_identifier(name).is_err(), "accepted {name}");
+            assert!(validate_label(name).is_err());
+        }
     }
 }
