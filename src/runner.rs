@@ -825,4 +825,159 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    // ---- Step 11: cross-engine scientific literals + per-sample integ (gated) ----
+
+    #[test]
+    fn scientific_literals_cross_engine() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("SciLiterals");
+        ws.regions = vec![
+            Region::Math(Expression::new("h", "6.626e-34")),
+            Region::Math(Expression::new("c", "3e8 m / s")),
+            Region::Math(Expression::new("k", "2e-3 m")),
+        ];
+        ws.evaluate_all();
+        assert_eq!(ws.bindings.get("h").unwrap().value, 6.626e-34);
+        assert_eq!(ws.bindings.get("c").unwrap().value, 3e8);
+        assert_eq!(ws.bindings.get("k").unwrap().value, 0.002);
+        let dir = test_dir("sci_lit");
+        let script = write_script(&dir, &generate_python(&ws));
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        assert!(
+            outcome.success,
+            "problem: {:?}\nstderr: {}",
+            outcome.problem, outcome.stderr
+        );
+        assert!(
+            outcome.stdout.contains("h = 6.626e-34"),
+            "stdout: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("c = 300000000"),
+            "stdout: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("meter / second"),
+            "stdout: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("k = 0.002 meter"),
+            "stdout: {}",
+            outcome.stdout
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn integ_scalar_cross_engine() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("IntegScalar");
+        ws.regions = vec![Region::Math(Expression::new("i", "integ(x^2, x, 0, 3)"))];
+        ws.evaluate_all();
+        let rb = ws.bindings.get("i").expect("rust integ binding");
+        assert!((rb.value - 9.0).abs() < 1e-9, "rust: {}", rb.value);
+        let dir = test_dir("integ_scalar");
+        let script = write_script(&dir, &generate_python(&ws));
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        assert!(
+            outcome.success,
+            "problem: {:?}\nstderr: {}",
+            outcome.problem, outcome.stderr
+        );
+        // Simpson is exact for quadratics up to fp rounding; parse the printed
+        // value rather than pinning its exact digits.
+        let line = outcome
+            .stdout
+            .lines()
+            .find(|l| l.starts_with("i = "))
+            .expect("i line");
+        let val: f64 = line[4..].trim().parse().expect("float");
+        assert!((val - 9.0).abs() < 1e-9, "python: {val}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn integ_array_bound_matches_rust_per_sample() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        // Rust reference: the plot path expands calculus per sample, i.e. one
+        // scalar Simpson integral per linspace point.
+        let n = 7usize;
+        let mut ws = Worksheet::new("IntegArray");
+        let mut plot = crate::plot::PlotPane::default();
+        plot.var = "x".to_owned();
+        plot.expr = "integ(t^2, t, 0, x)".to_owned();
+        plot.x_min = 0.0;
+        plot.x_max = 3.0;
+        plot.samples = n;
+        ws.regions = vec![Region::Plot(plot)];
+
+        let binds: std::collections::HashMap<String, crate::quantity::Quantity> =
+            crate::quantity::default_bindings()
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+        let mut expected = Vec::new();
+        for i in 0..n {
+            let x = 3.0 * i as f64 / (n - 1) as f64;
+            let q = crate::quantity::numerical_integral("t^2", "t", 0.0, x, &binds);
+            assert!(q.error.is_none());
+            expected.push(q.value);
+        }
+
+        // Python: run the real generated plot script and print the y array.
+        let mut code = generate_python(&ws);
+        code.push_str("print('Y', [float(v) for v in y])\n");
+        let dir = test_dir("integ_array");
+        let script = write_script(&dir, &code);
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        assert!(
+            outcome.success,
+            "problem: {:?}\nstderr: {}",
+            outcome.problem, outcome.stderr
+        );
+        assert!(dir.join("plot_1.png").exists(), "PNG not saved");
+        let line = outcome
+            .stdout
+            .lines()
+            .find(|l| l.starts_with("Y "))
+            .expect("Y line");
+        let nums: Vec<f64> = line[2..]
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(|s| s.trim().parse().expect("float"))
+            .collect();
+        assert_eq!(nums.len(), n);
+        for (i, (got, want)) in nums.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-9 * (1.0 + want.abs()),
+                "sample {i}: python {got} rust {want}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

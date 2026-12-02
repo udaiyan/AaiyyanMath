@@ -315,6 +315,28 @@ fn tokenize(input: &str) -> Vec<Tok> {
                     i += 1;
                 }
             }
+            i = scan_exponent(&chars, i);
+            toks.push(Tok::Num(chars[start..i].iter().collect()));
+            continue;
+        }
+        // Leading-dot literals (".5", ".5e3") are recognized only in prefix
+        // position — start of input or after an operator, '(' or ','. After an
+        // operand the '.' stays Other, so "x.5" and "2.5.3" keep their existing
+        // malformed-input behavior instead of silently becoming a number.
+        if c == '.'
+            && i + 1 < chars.len()
+            && chars[i + 1].is_ascii_digit()
+            && matches!(
+                toks.last(),
+                None | Some(Tok::Op(_)) | Some(Tok::LParen) | Some(Tok::Comma)
+            )
+        {
+            let start = i;
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            i = scan_exponent(&chars, i);
             toks.push(Tok::Num(chars[start..i].iter().collect()));
             continue;
         }
@@ -336,6 +358,92 @@ fn tokenize(input: &str) -> Vec<Tok> {
         i += 1;
     }
     toks
+}
+
+/// Consume an adjacent scientific-notation suffix (`e`/`E`, optional `+`/`-`,
+/// then at least one digit) starting at `i`. Returns the new scan position,
+/// unchanged when no valid suffix is present — so `1e` stays `1*e`, `2 e`
+/// stays `2*e` (whitespace breaks adjacency) and `2e-x` stays `2*e-x`.
+fn scan_exponent(chars: &[char], i: usize) -> usize {
+    if i >= chars.len() || (chars[i] != 'e' && chars[i] != 'E') {
+        return i;
+    }
+    let mut j = i + 1;
+    if j < chars.len() && (chars[j] == '+' || chars[j] == '-') {
+        j += 1;
+    }
+    let digits_start = j;
+    while j < chars.len() && chars[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == digits_start {
+        i
+    } else {
+        j
+    }
+}
+
+/// Expand a scientific-notation literal to a plain decimal by shifting the
+/// decimal point over the digit string — pure text, no f64 parsing here, so
+/// exmex keeps its default digits-and-dots number pattern and each engine's
+/// own correctly-rounded parser yields bit-identical values (Python shares
+/// this rewrite). Plain literals pass through byte-identical, and the output
+/// never contains an exponent marker, which keeps preprocess idempotent.
+///
+/// Magnitudes beyond f64 range are clamped to a canonical decimal that parses
+/// to inf / 0 in BOTH engines (matching Python `float()` semantics), so the
+/// output stays length-bounded even for `1e999999999999999999999`.
+fn expand_sci_num(s: &str) -> String {
+    let e_pos = match s.find(['e', 'E']) {
+        Some(p) => p,
+        None => return s.to_string(),
+    };
+    let mantissa = &s[..e_pos];
+    let exp_str = &s[e_pos + 1..];
+    // Saturating: the exponent may have arbitrarily many digits.
+    let exp: i64 = exp_str.parse().unwrap_or(if exp_str.starts_with('-') {
+        i64::MIN
+    } else {
+        i64::MAX
+    });
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (mantissa, ""),
+    };
+    let all_digits = format!("{int_part}{frac_part}");
+    let digits = all_digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return "0".to_string();
+    }
+    let stripped = (all_digits.len() - digits.len()) as i64;
+    // value = 0.<digits> * 10^point, with digits[0] != '0'.
+    let point = (int_part.len() as i64)
+        .saturating_add(exp)
+        .saturating_sub(stripped);
+    if point > 400 {
+        // >= 1e400 overflows to inf for every f64 parser.
+        return format!("1{}", "0".repeat(400));
+    }
+    if point <= -400 {
+        // < 1e-400 underflows to 0 for every f64 parser.
+        return "0".to_string();
+    }
+    let out = if point <= 0 {
+        format!("0.{}{digits}", "0".repeat((-point) as usize))
+    } else if point as usize >= digits.len() {
+        format!("{digits}{}", "0".repeat(point as usize - digits.len()))
+    } else {
+        format!(
+            "{}.{}",
+            &digits[..point as usize],
+            &digits[point as usize..]
+        )
+    };
+    if out.contains('.') {
+        out.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        out
+    }
 }
 
 struct Rewriter {
@@ -374,7 +482,7 @@ impl Rewriter {
         match self.peek().cloned() {
             Some(Tok::Num(s)) => {
                 self.pos += 1;
-                out.push_str(&s);
+                out.push_str(&expand_sci_num(&s));
             }
             Some(Tok::Ident(name)) => {
                 self.pos += 1;
@@ -498,6 +606,9 @@ impl Rewriter {
 /// `ms` stays one identifier (milliseconds); `m s` is m·s. Malformed input is
 /// passed through for exmex to reject. Idempotent: the output contains no
 /// juxtaposition, so re-processing it changes nothing.
+///
+/// Scientific-notation literals (`1e-5`, `2E3`) are expanded to plain decimals
+/// here (shared with the Python codegen); a bare `e` remains Euler's constant.
 pub fn preprocess(input: &str) -> String {
     let mut rw = Rewriter {
         toks: tokenize(input),
@@ -508,7 +619,8 @@ pub fn preprocess(input: &str) -> String {
     // exmex produces the parse error, not us).
     for tok in &rw.toks[rw.pos..] {
         match tok {
-            Tok::Num(s) | Tok::Ident(s) => out.push_str(s),
+            Tok::Num(s) => out.push_str(&expand_sci_num(s)),
+            Tok::Ident(s) => out.push_str(s),
             Tok::Op(c) | Tok::Other(c) => out.push(*c),
             Tok::LParen => out.push('('),
             Tok::RParen => out.push(')'),
@@ -1269,11 +1381,156 @@ mod tests {
         assert_eq!(preprocess("x (y)"), "x*(y)");
     }
 
+    // ---- Step 11a: scientific-notation literals (shared preprocess) ----
+
     #[test]
-    fn preprocess_scientific_notation_is_not_special() {
-        // Existing behavior preserved: `e` is Euler's constant, so `1e-5`
-        // means 1*e - 5. Scientific-notation literals are a later step.
-        assert_eq!(preprocess("1e-5"), "1*e-5");
+    fn preprocess_scientific_literals() {
+        // An adjacent e/E + optional sign + digits is ONE literal, expanded to
+        // a plain decimal so exmex keeps its default digits-and-dots pattern.
+        for (input, expected) in [
+            ("1e-5", "0.00001"),
+            ("2E3", "2000"),
+            ("1.5e-3", "0.0015"),
+            ("1e+2", "100"),
+            ("5e0", "5"),
+            ("0e9", "0"),
+            ("1.e2", "100"),
+            ("1e0", "1"),
+            ("007e2", "700"),
+            ("1.50e-3", "0.0015"),
+            ("123.456e-2", "1.23456"),
+            ("0.001e3", "1"),
+            ("10e-1", "1"),
+            ("3e8", "300000000"),
+        ] {
+            assert_eq!(preprocess(input), expected, "input {input:?}");
+        }
+        assert_eq!(preprocess("6.626e-34"), format!("0.{}6626", "0".repeat(33)));
+    }
+
+    #[test]
+    fn preprocess_scientific_adjacency_rules() {
+        // Whitespace breaks adjacency; a bare 'e' (no digits) stays Euler's e.
+        assert_eq!(preprocess("2 e"), "2*e");
+        assert_eq!(preprocess("1e"), "1*e");
+        assert_eq!(preprocess("1 e-5"), "1*e-5");
+        assert_eq!(preprocess("2e -3"), "2*e-3");
+        assert_eq!(preprocess("2e-x"), "2*e-x");
+        assert_eq!(preprocess("1e-5e-5"), "0.00001*e-5");
+        assert_eq!(preprocess("2e3e4"), "2000*e4");
+        assert_eq!(preprocess("e5"), "e5");
+    }
+
+    #[test]
+    fn preprocess_scientific_malformed_passthrough() {
+        // preprocess stays infallible; exmex rejects what it cannot parse.
+        assert_eq!(preprocess("1e+"), "1*e+");
+        assert_eq!(preprocess("1e-"), "1*e-");
+        assert_eq!(preprocess("2e+"), "2*e+");
+        assert_eq!(preprocess("1_000e3"), "1*_000e3");
+        assert_eq!(preprocess("E5"), "E5");
+    }
+
+    #[test]
+    fn preprocess_scientific_units_and_precedence() {
+        assert_eq!(preprocess("2e-3m"), "0.002*m");
+        assert_eq!(preprocess("2e-3 m"), "0.002*m");
+        assert_eq!(preprocess("3e8 m / s"), "300000000*m/s");
+        assert_eq!(preprocess("1e-5 s"), "0.00001*s");
+        assert_eq!(preprocess("2e3^2"), "2000^2");
+        assert_eq!(preprocess("1 / 2e3"), "1/2000");
+        assert_eq!(preprocess("5 m / 2e-3 s"), "5*m/(0.002*s)");
+        assert_eq!(preprocess("2 * 1e3"), "2*1000");
+    }
+
+    #[test]
+    fn preprocess_scientific_idempotent() {
+        for s in [
+            "1e-5",
+            "2E3",
+            "1.5e-3",
+            "2e-3m",
+            "3e8 m / s",
+            "5 m / 2e-3 s",
+            ".5e3",
+            "1e999",
+            "1e-999",
+            "2e3^2",
+            "1e-5e-5",
+        ] {
+            let once = preprocess(s);
+            assert_eq!(preprocess(&once), once, "not idempotent for {s:?}");
+        }
+    }
+
+    #[test]
+    fn preprocess_scientific_overflow_underflow() {
+        // Beyond f64 range both engines agree: inf / 0 (Python float() semantics).
+        let inf_form = format!("1{}", "0".repeat(400));
+        assert_eq!(preprocess("1e999"), inf_form);
+        assert_eq!(preprocess("1e999999999999999999999"), inf_form);
+        assert_eq!(preprocess("1e-999"), "0");
+        assert_eq!(preprocess("1e-999999999999999999999"), "0");
+        assert_eq!(preprocess("0e999999"), "0");
+        assert_eq!(preprocess("1e308").len(), 309);
+        // Output stays bounded even for absurd exponents.
+        assert!(preprocess("1e999999999999999999999").len() <= 401);
+        assert!(eval_str("1e999").value.is_infinite());
+        assert_eq!(eval_str("1e-999").value, 0.0);
+    }
+
+    #[test]
+    fn preprocess_leading_dot_literals() {
+        // ".5"-style literals are recognized only in prefix position.
+        assert_eq!(preprocess(".5"), ".5");
+        assert_eq!(preprocess(".5e3"), "500");
+        assert_eq!(preprocess("2*.5e3"), "2*500");
+        assert_eq!(preprocess("(.5e3)"), "(500)");
+        assert_eq!(preprocess(".25e2 m"), "25*m");
+        assert_eq!(preprocess("-.5e1"), "-5");
+        // After an operand the '.' stays Other — existing behavior preserved.
+        assert_eq!(preprocess("x.5"), "x.5");
+        assert_eq!(preprocess("2.5.3"), "2.5.3");
+        assert_eq!(preprocess("2 .5"), "2.5");
+    }
+
+    #[test]
+    fn eval_scientific_literals() {
+        assert_eq!(eval_str("1e-5").value, 1e-5);
+        assert_eq!(eval_str("1E-5").value, 1e-5);
+        assert_eq!(eval_str("2E3").value, 2000.0);
+        assert_eq!(eval_str("1e+2").value, 100.0);
+        assert_eq!(eval_str("6.626e-34").value, 6.626e-34);
+        assert_eq!(eval_str(".5e3").value, 500.0);
+        let len = eval_str("2e-3 m");
+        assert_eq!(len.value, 0.002);
+        assert_eq!(len.dim, Dim::LENGTH);
+        let vel = eval_str("3e8 m / s");
+        assert_eq!(vel.value, 3e8);
+        assert_eq!(vel.dim, Dim::LENGTH / Dim::TIME);
+    }
+
+    #[test]
+    fn eval_scientific_preserves_euler() {
+        assert_eq!(eval_str("2 e").value, 2.0 * std::f64::consts::E);
+        assert_eq!(eval_str("1e").value, std::f64::consts::E);
+        assert_eq!(eval_str("1 e-5").value, std::f64::consts::E - 5.0);
+        assert_eq!(eval_str("2e -3").value, 2.0 * std::f64::consts::E - 3.0);
+        let r = eval_with("2e-x", &[("x", q(1.0))]);
+        assert_eq!(r.value, 2.0 * std::f64::consts::E - 1.0);
+    }
+
+    #[test]
+    fn eval_scientific_in_calculus() {
+        // Scientific literals work as calculus bounds, bodies and guesses.
+        let i = eval_str("integ(x^2, x, 0, 1e0)");
+        assert!((i.value - 1.0 / 3.0).abs() < 1e-9);
+        let j = eval_str("integ(x^2, x, 0, 2e0)");
+        assert!((j.value - 8.0 / 3.0).abs() < 1e-9);
+        let d = eval_with("deriv(1e-3*x^2, x)", &[("x", q(3.0))]);
+        assert!((d.value - 0.006).abs() < 1e-7);
+        let r = eval_str("root(x^2 - 4e0, x, 1e0)");
+        assert!((r.value - 2.0).abs() < 1e-6);
     }
 
     #[test]

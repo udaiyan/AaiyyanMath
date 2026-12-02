@@ -99,13 +99,19 @@ pub fn generate_python(ws: &Worksheet) -> String {
     code.push_str("        except (ZeroDivisionError, OverflowError) as exc:\n");
     code.push_str("            raise ValueError(\"deriv is non-finite at the evaluation point - singular or overflow\") from exc\n");
     code.push_str("    return (f(x + h) - f(x - h)) / (2 * h)\n\n");
+    // _integ sums with axis=0 (Step 11b) so an ARRAY bound (plot sampling)
+    // integrates each linspace column independently; the scalar path is
+    // unchanged (axis=0 on a 1-D sum equals an axis-less sum). Mirrors Rust's
+    // per-sample integ expansion in plot.rs.
     code.push_str("def _integ(f, a, b, n=1000):\n");
     code.push_str("    a = getattr(a, \"magnitude\", a)\n");
     code.push_str("    b = getattr(b, \"magnitude\", b)\n");
     code.push_str("    xs = np.linspace(a, b, n + 1)\n");
     code.push_str("    ys = f(xs) * np.ones_like(xs)\n");
     code.push_str("    h = (b - a) / n\n");
-    code.push_str("    total = (h / 3) * (ys[0] + ys[-1] + 4 * np.sum(ys[1:-1:2]) + 2 * np.sum(ys[2:-2:2]))\n");
+    code.push_str(
+        "    total = (h / 3) * (ys[0] + ys[-1] + 4 * np.sum(ys[1:-1:2], axis=0) + 2 * np.sum(ys[2:-2:2], axis=0))\n",
+    );
     code.push_str("    return _guard_scalar(\"integ\", total)\n\n");
     // factorial: dimensionless non-negative integer <= 170 (f64 overflow limit).
     // Scalars raise a clear error; arrays keep nan so matplotlib skips bad samples.
@@ -901,5 +907,50 @@ mod tests {
         assert_eq!(to_python("mod(7 m, 3 m)"), "np.mod(7*m,3*m)");
         assert_eq!(to_python("2 atan2(1, 1)"), "2*np.arctan2(1,1)");
         assert_eq!(to_python("3 factorial(4)"), "3*_factorial(4)");
+    }
+
+    // ---- Step 11: scientific literals + per-sample integ array bounds ----
+
+    #[test]
+    fn scientific_literal_codegen() {
+        // The shared preprocess expands literals, so Python sees plain decimals.
+        assert_eq!(to_python("1e-5"), "0.00001");
+        assert_eq!(to_python("1e+2"), "100");
+        assert_eq!(to_python("2e-3 m"), "0.002*m");
+        assert_eq!(to_python("3e8 m / s"), "300000000*m/s");
+        assert_eq!(to_python("2 e"), "2*e");
+        let code = generate_python(&make_math_ws("h", "6.626e-34"));
+        assert!(code.contains(&format!("h = 0.{}6626", "0".repeat(33))));
+    }
+
+    #[test]
+    fn integ_helper_sums_per_column() {
+        // Step 11b: axis=0 keeps each linspace column independent when a bound
+        // is an array (plot sampling). Scalar sums are unchanged.
+        let code = generate_python(&make_math_ws("a", "1"));
+        assert!(code.contains("np.sum(ys[1:-1:2], axis=0)"));
+        assert!(code.contains("np.sum(ys[2:-2:2], axis=0)"));
+        assert!(!code.contains("np.sum(ys[1:-1:2])"));
+        assert!(!code.contains("np.sum(ys[2:-2:2])"));
+    }
+
+    #[test]
+    fn integ_plot_codegen_unchanged() {
+        assert_eq!(
+            to_python_ctx("integ(t^2, t, 0, x)", Some("x")),
+            "_integ(lambda t: t**2, 0, x)"
+        );
+    }
+
+    #[test]
+    fn scientific_in_calculus_codegen() {
+        assert_eq!(
+            to_python("integ(x^2, x, 0, 1e0)"),
+            "_integ(lambda x: x**2, 0, 1)"
+        );
+        assert_eq!(
+            to_python("deriv(1e-3*x^2, x)"),
+            "_deriv(lambda x: 0.001*x**2, globals().get(\"x\", 0.0))"
+        );
     }
 }
