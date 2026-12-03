@@ -1,5 +1,7 @@
 mod app;
 mod expression;
+#[cfg(test)]
+mod golden;
 mod label;
 mod plot;
 mod python;
