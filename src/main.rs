@@ -8,6 +8,7 @@ mod python;
 mod quantity;
 mod region;
 mod runner;
+mod value;
 mod worksheet;
 
 fn main() -> eframe::Result<()> {

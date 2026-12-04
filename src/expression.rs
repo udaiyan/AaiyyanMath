@@ -1,4 +1,5 @@
 use crate::quantity::{Quantity, QuantityOpsFactory};
+use crate::value::Range;
 use eframe::egui;
 use exmex::{Express, FlatEx};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,8 @@ pub struct Expression {
     pub result: Option<Quantity>,
     #[serde(skip)]
     pub error: Option<String>,
+    #[serde(skip)]
+    pub range_result: Option<Range>,
 }
 
 impl Expression {
@@ -21,12 +24,14 @@ impl Expression {
             input: initial_input.to_owned(),
             result: None,
             error: None,
+            range_result: None,
         }
     }
 
     pub fn evaluate(&mut self, bindings: &HashMap<String, Quantity>) {
         self.result = None;
         self.error = None;
+        self.range_result = None;
 
         if let Err(e) = crate::label::validate_label(self.label.trim()) {
             self.error = Some(format!("Invalid label: {e}"));
@@ -34,6 +39,16 @@ impl Expression {
         }
 
         if self.input.trim().is_empty() {
+            return;
+        }
+
+        // Range literals (Step 13a) are evaluated before the scalar engine;
+        // they never enter exmex. Non-range inputs fall through unchanged.
+        if let Some(attempt) = crate::value::parse_range(&self.input, bindings) {
+            match attempt {
+                Ok(r) => self.range_result = Some(r),
+                Err(e) => self.error = Some(e),
+            }
             return;
         }
 
@@ -100,7 +115,7 @@ impl Expression {
                 .add(
                     egui::TextEdit::singleline(&mut self.input)
                         .desired_width(f32::INFINITY)
-                        .hint_text("e.g. deriv(x^2, x) or integ(x^2, x, 0, 3)"),
+                        .hint_text("e.g. 0..10, deriv(x^2, x) or integ(x^2, x, 0, 3)"),
                 )
                 .changed()
             {
@@ -110,7 +125,9 @@ impl Expression {
 
         ui.horizontal(|ui| {
             ui.label("=");
-            if let Some(q) = &self.result {
+            if let Some(r) = &self.range_result {
+                ui.monospace(format!("{}", r));
+            } else if let Some(q) = &self.result {
                 ui.monospace(format!("{}", q));
             } else if let Some(err) = &self.error {
                 ui.colored_label(egui::Color32::RED, err);
@@ -320,5 +337,64 @@ mod tests {
         e.evaluate(&h(&[("x", q(0.0))]));
         assert!(e.error.is_none());
         assert!((e.result.unwrap().value - 0.0).abs() < 1e-6);
+    }
+
+    // ---- Step 13a: range literals ----
+
+    #[test]
+    fn range_literal_sets_range_result_not_scalar() {
+        let mut e = Expression::new("i", "0..10");
+        e.evaluate(&h(&[]));
+        assert!(e.result.is_none());
+        assert!(e.error.is_none());
+        let r = e.range_result.as_ref().unwrap();
+        assert_eq!(r.count(), 11);
+        assert_eq!(r.points(), (0..=10).map(|v| v as f64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn range_with_explicit_step() {
+        let mut e = Expression::new("t", "0, 0.1..1");
+        e.evaluate(&h(&[]));
+        let r = e.range_result.as_ref().unwrap();
+        assert_eq!(r.count(), 11);
+        assert!((r.points()[10] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn range_bounds_resolve_bindings() {
+        let mut e = Expression::new("i", "0..n");
+        e.evaluate(&h(&[("n", q(5.0))]));
+        assert_eq!(e.range_result.as_ref().unwrap().count(), 6);
+    }
+
+    #[test]
+    fn range_errors_are_reported() {
+        for (input, msg) in [
+            ("0, 0..5", "non-zero"),
+            ("0, 2..-5", "does not reach"),
+            ("0 m..10 s", "matching dimensions"),
+            ("0..", "invalid range bound"),
+        ] {
+            let mut e = Expression::new("i", input);
+            e.evaluate(&h(&[]));
+            assert!(e.range_result.is_none(), "{input}");
+            assert!(
+                e.error.as_ref().unwrap().contains(msg),
+                "{input}: {:?}",
+                e.error
+            );
+        }
+    }
+
+    #[test]
+    fn switching_input_clears_range_result() {
+        let mut e = Expression::new("i", "0..10");
+        e.evaluate(&h(&[]));
+        assert!(e.range_result.is_some());
+        e.input = "5".to_owned();
+        e.evaluate(&h(&[]));
+        assert!(e.range_result.is_none());
+        assert_eq!(e.result.unwrap().value, 5.0);
     }
 }

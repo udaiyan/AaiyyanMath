@@ -1,7 +1,7 @@
 use crate::expression::Expression;
 use crate::plot::PlotPane;
-use crate::quantity::Quantity;
 use crate::region::Region;
+use crate::value::{scalar_projection, Value};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ pub struct Worksheet {
     pub name: String,
     pub regions: Vec<Region>,
     #[serde(skip)]
-    pub bindings: HashMap<String, Quantity>,
+    pub bindings: HashMap<String, Value>,
 }
 
 impl Worksheet {
@@ -35,15 +35,37 @@ impl Worksheet {
 
     pub fn evaluate_all(&mut self) {
         self.bindings.clear();
-        let mut current_bindings = HashMap::new();
+        let mut current_bindings: HashMap<String, Value> = HashMap::new();
 
         for region in &mut self.regions {
             if let Region::Math(expr) = region {
-                expr.evaluate(&current_bindings);
-                if let Some(q) = &expr.result {
-                    let name = expr.label.trim().to_owned();
-                    if !name.is_empty() && crate::label::is_valid_label(&name) {
-                        current_bindings.insert(name, q.clone());
+                // The scalar engine only ever sees scalar bindings; ranges are
+                // excluded so they cannot silently coerce (Step 13a).
+                let scalars = scalar_projection(&current_bindings);
+                expr.evaluate(&scalars);
+
+                // A range variable used in a scalar expression surfaces as
+                // "Unknown variable" from the engine; rewrite it to a clear,
+                // range-specific message.
+                let range_err = expr.error.as_ref().and_then(|err| {
+                    unknown_var_name(err)
+                        .filter(|name| current_bindings.get(name).is_some_and(Value::is_range))
+                        .map(|name| {
+                            format!(
+                                "range variable '{name}' cannot be used in a scalar expression (element-wise operations arrive with vectors)"
+                            )
+                        })
+                });
+                if let Some(e) = range_err {
+                    expr.error = Some(e);
+                }
+
+                let name = expr.label.trim().to_owned();
+                if !name.is_empty() && crate::label::is_valid_label(&name) {
+                    if let Some(r) = &expr.range_result {
+                        current_bindings.insert(name, Value::Range(r.clone()));
+                    } else if let Some(q) = &expr.result {
+                        current_bindings.insert(name, Value::Scalar(q.clone()));
                     }
                 }
             }
@@ -59,8 +81,9 @@ impl Worksheet {
         let mut move_down_idx = None;
 
         let len = self.regions.len();
+        let plot_bindings = scalar_projection(&self.bindings);
 
-        for i in 0..len {
+        for (i, region) in self.regions.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 ui.strong(format!("Region {}", i + 1));
                 if ui.button("⬆").clicked() && i > 0 {
@@ -74,7 +97,7 @@ impl Worksheet {
                 }
             });
 
-            match &mut self.regions[i] {
+            match region {
                 Region::Text(txt) => {
                     ui.add(
                         egui::TextEdit::multiline(txt)
@@ -88,7 +111,7 @@ impl Worksheet {
                     }
                 }
                 Region::Plot(plot) => {
-                    plot.render(ui, &self.bindings);
+                    plot.render(ui, &plot_bindings);
                 }
             }
             ui.add_space(10.0);
@@ -143,6 +166,16 @@ impl Worksheet {
                 ui.monospace(format!("{} = {}", name, q));
             }
         }
+    }
+}
+
+/// Extract `X` from an engine error of the exact form `Unknown variable 'X'`.
+fn unknown_var_name(err: &str) -> Option<String> {
+    let prefix = "Unknown variable '";
+    if err.starts_with(prefix) && err.ends_with('\'') {
+        Some(err[prefix.len()..err.len() - 1].to_string())
+    } else {
+        None
     }
 }
 
@@ -295,5 +328,76 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("Unknown variable"));
+    }
+
+    // ---- Step 13a: range bindings ----
+
+    #[test]
+    fn range_variable_binds_as_range() {
+        let mut ws = Worksheet::new("Test");
+        ws.regions = vec![Region::Math(Expression::new("i", "0..10"))];
+        ws.evaluate_all();
+        let v = ws.bindings.get("i").unwrap();
+        assert!(v.is_range());
+        assert!(v.as_scalar().is_none());
+        assert_eq!(v.as_range().unwrap().count(), 11);
+    }
+
+    #[test]
+    fn range_in_scalar_expression_gives_clear_error() {
+        let mut ws = Worksheet::new("Test");
+        ws.regions = vec![
+            Region::Math(Expression::new("i", "0..10")),
+            Region::Math(Expression::new("b", "i + 1")),
+        ];
+        ws.evaluate_all();
+        assert!(!ws.bindings.contains_key("b"));
+        if let Region::Math(e) = &ws.regions[1] {
+            let err = e.error.as_ref().unwrap();
+            assert!(err.contains("range variable 'i'"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn scalar_bindings_still_work_alongside_ranges() {
+        let mut ws = Worksheet::new("Test");
+        ws.regions = vec![
+            Region::Math(Expression::new("n", "5")),
+            Region::Math(Expression::new("i", "0..n")),
+            Region::Math(Expression::new("a", "2 + 3")),
+        ];
+        ws.evaluate_all();
+        assert_eq!(ws.bindings.get("a").unwrap().value, 5.0);
+        assert_eq!(ws.bindings.get("i").unwrap().as_range().unwrap().count(), 6);
+    }
+
+    #[test]
+    fn range_display_is_compact() {
+        let mut ws = Worksheet::new("Test");
+        ws.regions = vec![Region::Math(Expression::new("i", "0..10"))];
+        ws.evaluate_all();
+        assert_eq!(
+            ws.bindings.get("i").unwrap().to_string(),
+            "0..10 (11 values)"
+        );
+    }
+
+    #[test]
+    fn range_input_round_trips_through_serde() {
+        let mut ws = Worksheet::new("Test");
+        ws.regions = vec![Region::Math(Expression::new("i", "0, 0.5..2"))];
+        let json = serde_json::to_string(&ws).unwrap();
+        let mut loaded: Worksheet = serde_json::from_str(&json).unwrap();
+        loaded.evaluate_all();
+        assert_eq!(
+            loaded
+                .bindings
+                .get("i")
+                .unwrap()
+                .as_range()
+                .unwrap()
+                .count(),
+            5
+        );
     }
 }
