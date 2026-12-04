@@ -144,6 +144,29 @@ def _root(f, x0, h=1e-5, _nan=False):
             return float("nan")
         raise
 
+def _range(a, b, step=None):
+    da = getattr(a, "dimensionality", None)
+    db = getattr(b, "dimensionality", None)
+    if da is not None and db is not None and da != db:
+        raise ValueError("range bounds must have matching dimensions")
+    a = float(getattr(a, "magnitude", a))
+    b = float(getattr(b, "magnitude", b))
+    if step is None:
+        step = 1.0 if b >= a else -1.0
+    else:
+        step = float(getattr(step, "magnitude", step))
+    if not (np.isfinite(a) and np.isfinite(b) and np.isfinite(step)):
+        raise ValueError("range bound is non-finite")
+    if step == 0.0:
+        raise ValueError("range step must be non-zero")
+    span = (b - a) / step
+    if span < 0.0:
+        raise ValueError("range step does not reach the end")
+    n = int(np.floor(span + 1e-9)) + 1
+    if n > 1000000:
+        raise ValueError("range has too many points (max 1000000)")
+    return a + np.arange(n) * step
+
 # Math Region 1
 x = 3
 print('x =', x)

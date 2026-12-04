@@ -81,7 +81,6 @@ impl Worksheet {
         let mut move_down_idx = None;
 
         let len = self.regions.len();
-        let plot_bindings = scalar_projection(&self.bindings);
 
         for (i, region) in self.regions.iter_mut().enumerate() {
             ui.horizontal(|ui| {
@@ -111,7 +110,7 @@ impl Worksheet {
                     }
                 }
                 Region::Plot(plot) => {
-                    plot.render(ui, &plot_bindings);
+                    plot.render(ui, &self.bindings);
                 }
             }
             ui.add_space(10.0);

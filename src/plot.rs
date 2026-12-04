@@ -1,4 +1,5 @@
 use crate::quantity::{Quantity, QuantityOpsFactory};
+use crate::value::{scalar_projection, Value};
 use eframe::egui;
 use egui_plot::{Legend, Line, Plot};
 use exmex::{Express, FlatEx};
@@ -28,6 +29,9 @@ struct PlotKey {
     x_max: f64,
     samples: usize,
     bindings: Vec<(String, Quantity)>,
+    /// When the plot variable is bound to a range, sample its points (Step 13b)
+    /// instead of the linspace defined by x_min/x_max/samples.
+    range: Option<crate::value::Range>,
 }
 
 impl Default for PlotPane {
@@ -46,7 +50,7 @@ impl Default for PlotPane {
 }
 
 impl PlotPane {
-    pub fn render(&mut self, ui: &mut egui::Ui, bindings: &HashMap<String, Quantity>) {
+    pub fn render(&mut self, ui: &mut egui::Ui, bindings: &HashMap<String, Value>) {
         ui.horizontal(|ui| {
             ui.label("y =");
             ui.add(
@@ -66,11 +70,17 @@ impl PlotPane {
             ui.add(egui::DragValue::new(&mut self.samples).range(10..=10_000));
         });
 
-        let mut bkeys: Vec<(String, Quantity)> = bindings
+        let scalars = scalar_projection(bindings);
+        let mut bkeys: Vec<(String, Quantity)> = scalars
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         bkeys.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let range = bindings
+            .get(self.var.trim())
+            .and_then(|v| v.as_range())
+            .cloned();
 
         let key = PlotKey {
             var: self.var.clone(),
@@ -79,6 +89,7 @@ impl PlotPane {
             x_max: self.x_max,
             samples: self.samples,
             bindings: bkeys,
+            range,
         };
 
         if self.last_key.as_ref() != Some(&key) {
@@ -138,14 +149,24 @@ impl PlotPane {
             }
         };
 
-        let n = key.samples.max(2);
+        // A range-bound variable supplies the sample points (magnitudes); the
+        // linspace x_min/x_max/samples are ignored in that case (Step 13b).
+        let xs: Vec<f64> = match &key.range {
+            Some(r) => r.points(),
+            None => {
+                let n = key.samples.max(2);
+                (0..n)
+                    .map(|i| {
+                        let t = i as f64 / (n - 1) as f64;
+                        key.x_min + (key.x_max - key.x_min) * t
+                    })
+                    .collect()
+            }
+        };
         let mut first_err: Option<String> = None;
-        let mut points: Vec<[f64; 2]> = Vec::with_capacity(n);
+        let mut points: Vec<[f64; 2]> = Vec::with_capacity(xs.len());
 
-        for i in 0..n {
-            let t = i as f64 / (n - 1) as f64;
-            let x = key.x_min + (key.x_max - key.x_min) * t;
-
+        for x in xs {
             // Calculus path builds a fresh expression for this sample;
             // the fast path leaves this None and reuses `cached`.
             let sample_expr: Option<FlatEx<Quantity, QuantityOpsFactory>> = if has_calculus {
@@ -240,6 +261,7 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), Quantity::new(*v, crate::quantity::Dim::ZERO)))
                 .collect(),
+            range: None,
         }
     }
 
@@ -416,5 +438,57 @@ mod tests {
         p.rebuild(&key);
         assert_eq!(p.points.len(), 3);
         assert!(p.error.is_none(), "got: {:?}", p.error);
+    }
+
+    // ---- Step 13b: range-driven plot sampling ----
+
+    #[test]
+    fn range_driven_plot_samples_range_points() {
+        let mut p = PlotPane::default();
+        let mut key = make_key("x^2", 0.0, 100.0, 500, &[]);
+        key.range = Some(crate::value::Range::new(
+            0.0,
+            1.0,
+            4.0,
+            crate::quantity::Dim::ZERO,
+        ));
+        p.rebuild(&key);
+        assert!(p.error.is_none(), "got: {:?}", p.error);
+        assert_eq!(p.points.len(), 5);
+        assert!((p.points[0][0] - 0.0).abs() < 1e-9);
+        assert!((p.points[4][0] - 4.0).abs() < 1e-9);
+        assert!((p.points[4][1] - 16.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn range_driven_plot_descending() {
+        let mut p = PlotPane::default();
+        let mut key = make_key("x", 0.0, 1.0, 10, &[]);
+        key.range = Some(crate::value::Range::new(
+            5.0,
+            -1.0,
+            1.0,
+            crate::quantity::Dim::ZERO,
+        ));
+        p.rebuild(&key);
+        assert!(p.error.is_none(), "got: {:?}", p.error);
+        assert_eq!(p.points.len(), 5);
+        assert!((p.points[0][0] - 5.0).abs() < 1e-9);
+        assert!((p.points[4][0] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn range_overrides_linspace_params() {
+        let mut p = PlotPane::default();
+        // linspace params would give 3 points; the range gives 11.
+        let mut key = make_key("x", 0.0, 1.0, 3, &[]);
+        key.range = Some(crate::value::Range::new(
+            0.0,
+            1.0,
+            10.0,
+            crate::quantity::Dim::ZERO,
+        ));
+        p.rebuild(&key);
+        assert_eq!(p.points.len(), 11);
     }
 }

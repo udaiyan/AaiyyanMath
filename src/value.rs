@@ -1,4 +1,4 @@
-//! Range values (Step 13a). A range is the lazy Mathcad sequence
+//! Range values (Step 13). A range is the lazy Mathcad sequence
 //! `start, start + step, ...` up to an INCLUSIVE end. It is not materialized
 //! into a vector here; vectors/matrices arrive in Steps 14/15.
 //!
@@ -59,8 +59,8 @@ impl Range {
         (span + 1e-9).floor() as usize + 1
     }
 
-    /// Materialize the point magnitudes (tests now; plots/codegen in 13b).
-    #[allow(dead_code)] // used by tests now; range-driven plots/codegen use it in 13b
+    /// Materialize the point magnitudes. Used by range-driven plot sampling
+    /// (plot.rs) and mirrored by the Python `_range` helper.
     pub fn points(&self) -> Vec<f64> {
         (0..self.count())
             .map(|i| self.start + i as f64 * self.step)
@@ -108,7 +108,6 @@ impl Value {
         }
     }
 
-    #[allow(dead_code)] // used by tests now; range-driven plots use it in 13b
     pub fn as_range(&self) -> Option<&Range> {
         match self {
             Value::Range(r) => Some(r),
@@ -166,6 +165,17 @@ fn find_range_op(input: &str) -> Option<usize> {
     None
 }
 
+/// Split range syntax into its trimmed `left` (`start` or `start, second`) and
+/// `right` (`end`) parts, without evaluating them. Shared by the evaluator
+/// (`parse_range`) and the Python codegen so both see the same syntax.
+pub fn range_parts(input: &str) -> Option<(String, String)> {
+    let idx = find_range_op(input)?;
+    Some((
+        input[..idx].trim().to_string(),
+        input[idx + 2..].trim().to_string(),
+    ))
+}
+
 /// Detect and evaluate range syntax `start..end` or `start, second..end`.
 /// Returns `None` when the input is not range syntax (so the normal scalar
 /// path runs); `Some(Err(..))` for malformed ranges; `Some(Ok(range))` on success.
@@ -173,10 +183,8 @@ pub fn parse_range(
     input: &str,
     bindings: &HashMap<String, Quantity>,
 ) -> Option<Result<Range, String>> {
-    let idx = find_range_op(input)?;
-    let left = input[..idx].trim();
-    let right = input[idx + 2..].trim();
-    Some(build_range(left, right, bindings))
+    let (left, right) = range_parts(input)?;
+    Some(build_range(&left, &right, bindings))
 }
 
 fn build_range(
@@ -373,5 +381,18 @@ mod tests {
         b.insert("n".into(), Quantity::new(4.0, Dim::ZERO));
         let r = parse_range("1..n", &b).unwrap().unwrap();
         assert_eq!(r.count(), 4);
+    }
+
+    #[test]
+    fn range_parts_splits_without_evaluating() {
+        assert_eq!(
+            range_parts("0, 0.5..2"),
+            Some(("0, 0.5".to_string(), "2".to_string()))
+        );
+        assert_eq!(
+            range_parts("0..n"),
+            Some(("0".to_string(), "n".to_string()))
+        );
+        assert_eq!(range_parts("2 + 3"), None);
     }
 }

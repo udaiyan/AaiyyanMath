@@ -980,4 +980,142 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    // ---- Step 13b: cross-engine range parity (gated) ----
+
+    #[test]
+    fn range_assignment_cross_engine() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("RangeAssign");
+        ws.regions = vec![Region::Math(Expression::new("i", "0, 0.1..1"))];
+        ws.evaluate_all();
+        let xs = ws.bindings.get("i").unwrap().as_range().unwrap().points();
+        assert_eq!(xs.len(), 11);
+        let mut code = generate_python(&ws);
+        code.push_str("print('X', [float(v) for v in i])\n");
+        let dir = test_dir("range_assign");
+        let script = write_script(&dir, &code);
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        assert!(
+            outcome.success,
+            "problem: {:?}\nstderr: {}",
+            outcome.problem, outcome.stderr
+        );
+        let line = outcome
+            .stdout
+            .lines()
+            .find(|l| l.starts_with("X "))
+            .expect("X line");
+        let nums: Vec<f64> = line[2..]
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(|s| s.trim().parse().expect("float"))
+            .collect();
+        assert_eq!(nums.len(), xs.len());
+        for (i, (got, want)) in nums.iter().zip(xs.iter()).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-9 * (1.0 + want.abs()),
+                "sample {i}: python {got} rust {want}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_driven_plot_cross_engine() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("RangePlot");
+        let mut plot = crate::plot::PlotPane::default();
+        plot.var = "i".to_owned();
+        plot.expr = "i^2".to_owned();
+        ws.regions = vec![
+            Region::Math(Expression::new("i", "0, 0.5..2")),
+            Region::Plot(plot),
+        ];
+        ws.evaluate_all();
+        let xs = ws.bindings.get("i").unwrap().as_range().unwrap().points();
+        let expected_y: Vec<f64> = xs.iter().map(|x| x * x).collect();
+        let mut code = generate_python(&ws);
+        code.push_str("print('Y', [float(v) for v in y])\n");
+        let dir = test_dir("range_plot");
+        let script = write_script(&dir, &code);
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        assert!(
+            outcome.success,
+            "problem: {:?}\nstderr: {}",
+            outcome.problem, outcome.stderr
+        );
+        assert!(dir.join("plot_2.png").exists(), "PNG not saved");
+        let line = outcome
+            .stdout
+            .lines()
+            .find(|l| l.starts_with("Y "))
+            .expect("Y line");
+        let nums: Vec<f64> = line[2..]
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(|s| s.trim().parse().expect("float"))
+            .collect();
+        assert_eq!(nums.len(), expected_y.len());
+        for (i, (got, want)) in nums.iter().zip(expected_y.iter()).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-9 * (1.0 + want.abs()),
+                "sample {i}: python {got} rust {want}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_descending_cross_engine() {
+        let Some(py) = find_python() else {
+            eprintln!("skipping: Python not found");
+            return;
+        };
+        if !has_worksheet_deps(py) {
+            eprintln!("skipping: numpy/pint/matplotlib not installed");
+            return;
+        }
+        let mut ws = Worksheet::new("RangeDesc");
+        ws.regions = vec![Region::Math(Expression::new("d", "5..1"))];
+        ws.evaluate_all();
+        let xs = ws.bindings.get("d").unwrap().as_range().unwrap().points();
+        assert_eq!(xs, vec![5.0, 4.0, 3.0, 2.0, 1.0]);
+        let mut code = generate_python(&ws);
+        code.push_str("print('X', [float(v) for v in d])\n");
+        let dir = test_dir("range_desc");
+        let script = write_script(&dir, &code);
+        let outcome = run_script(&script, &dir, &no_cancel(), Duration::from_secs(30), py);
+        assert!(
+            outcome.success,
+            "problem: {:?}\nstderr: {}",
+            outcome.problem, outcome.stderr
+        );
+        let line = outcome
+            .stdout
+            .lines()
+            .find(|l| l.starts_with("X "))
+            .expect("X line");
+        let nums: Vec<f64> = line[2..]
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(|s| s.trim().parse().expect("float"))
+            .collect();
+        assert_eq!(nums, xs);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

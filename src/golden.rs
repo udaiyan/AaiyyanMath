@@ -28,6 +28,7 @@ const NAMES: &[&str] = &[
     "variadic_functions",
     "root_and_plots",
     "text_invalid_unnamed",
+    "ranges_plots",
 ];
 
 fn math_region(label: &str, input: &str) -> Region {
@@ -114,6 +115,17 @@ fn build(name: &str) -> Worksheet {
                 plot_region("x", "", 0.0, 1.0, 3),
             ],
         ),
+        "ranges_plots" => ws(
+            "Ranges",
+            vec![
+                math_region("i", "0..10"),
+                math_region("t", "0, 0.1..1"),
+                math_region("d", "5..1"),
+                math_region("len", "0 m..2 m"),
+                plot_region("i", "i^2", 0.0, 10.0, 50),
+                plot_region("t", "sin(t)", 0.0, 1.0, 20),
+            ],
+        ),
         _ => panic!("unknown golden case: {name}"),
     }
 }
@@ -170,6 +182,11 @@ fn golden_root_and_plots() {
 #[test]
 fn golden_text_invalid_unnamed() {
     check_golden("text_invalid_unnamed", &build("text_invalid_unnamed"));
+}
+
+#[test]
+fn golden_ranges_plots() {
+    check_golden("ranges_plots", &build("ranges_plots"));
 }
 
 #[test]

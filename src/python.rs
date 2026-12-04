@@ -174,6 +174,33 @@ pub fn generate_python(ws: &Worksheet) -> String {
     code.push_str("            return float(\"nan\")\n");
     code.push_str("        raise\n\n");
 
+    // _range mirrors value::Range::points — inclusive end, same 1e-9 epsilon and
+    // 1e6 point cap — so a range variable is the SAME array in both engines.
+    code.push_str("def _range(a, b, step=None):\n");
+    code.push_str("    da = getattr(a, \"dimensionality\", None)\n");
+    code.push_str("    db = getattr(b, \"dimensionality\", None)\n");
+    code.push_str("    if da is not None and db is not None and da != db:\n");
+    code.push_str("        raise ValueError(\"range bounds must have matching dimensions\")\n");
+    code.push_str("    a = float(getattr(a, \"magnitude\", a))\n");
+    code.push_str("    b = float(getattr(b, \"magnitude\", b))\n");
+    code.push_str("    if step is None:\n");
+    code.push_str("        step = 1.0 if b >= a else -1.0\n");
+    code.push_str("    else:\n");
+    code.push_str("        step = float(getattr(step, \"magnitude\", step))\n");
+    code.push_str("    if not (np.isfinite(a) and np.isfinite(b) and np.isfinite(step)):\n");
+    code.push_str("        raise ValueError(\"range bound is non-finite\")\n");
+    code.push_str("    if step == 0.0:\n");
+    code.push_str("        raise ValueError(\"range step must be non-zero\")\n");
+    code.push_str("    span = (b - a) / step\n");
+    code.push_str("    if span < 0.0:\n");
+    code.push_str("        raise ValueError(\"range step does not reach the end\")\n");
+    code.push_str("    n = int(np.floor(span + 1e-9)) + 1\n");
+    code.push_str("    if n > 1000000:\n");
+    code.push_str("        raise ValueError(\"range has too many points (max 1000000)\")\n");
+    code.push_str("    return a + np.arange(n) * step\n\n");
+
+    // Labels assigned a range, so a plot over that variable samples its points.
+    let mut range_labels = std::collections::HashSet::new();
     for (i, region) in ws.regions.iter().enumerate() {
         match region {
             Region::Text(txt) => {
@@ -198,6 +225,9 @@ pub fn generate_python(ws: &Worksheet) -> String {
                     ));
                     continue;
                 }
+                if !label.is_empty() && crate::value::range_parts(&expr.input).is_some() {
+                    range_labels.insert(label.to_string());
+                }
                 code.push_str(&format!("# Math Region {}\n", i + 1));
                 let py_input = to_python(&expr.input);
 
@@ -220,10 +250,16 @@ pub fn generate_python(ws: &Worksheet) -> String {
                     continue;
                 }
                 code.push_str("# Plot Region\n");
-                code.push_str(&format!(
-                    "{} = np.linspace({}, {}, {})\n",
-                    var, plot.x_min, plot.x_max, plot.samples
-                ));
+                if range_labels.contains(var) {
+                    code.push_str(&format!(
+                        "# {var} is a range variable; plotting its points\n"
+                    ));
+                } else {
+                    code.push_str(&format!(
+                        "{} = np.linspace({}, {}, {})\n",
+                        var, plot.x_min, plot.x_max, plot.samples
+                    ));
+                }
                 code.push_str(&format!("y = {}\n", to_python_ctx(&plot.expr, Some(var))));
                 code.push_str("y = getattr(y, \"magnitude\", y)  # strip units for plotting\n");
                 code.push_str(&format!("plt.plot({}, y)\n", var));
@@ -246,6 +282,22 @@ fn to_python(expr: &str) -> String {
 /// at the linspace array itself instead of the variable's bound value, and root
 /// is expanded into a per-sample comprehension over that variable.
 fn to_python_ctx(expr: &str, plot_var: Option<&str>) -> String {
+    // Range literals (Step 13b) become _range(...) arrays, mirroring
+    // value::parse_range (inclusive end, same epsilon and point cap). Bounds are
+    // converted recursively so they may reference variables/units.
+    if let Some((left, right)) = crate::value::range_parts(expr) {
+        let parts = split_top_level(&left, ',');
+        if parts.len() <= 2 && !parts[0].trim().is_empty() && !right.trim().is_empty() {
+            let a = to_python_ctx(parts[0].trim(), plot_var);
+            let b = to_python_ctx(right.trim(), plot_var);
+            if parts.len() == 2 {
+                let second = to_python_ctx(parts[1].trim(), plot_var);
+                return format!("_range({a}, {b}, ({second}) - ({a}))");
+            }
+            return format!("_range({a}, {b})");
+        }
+        // Malformed range: fall through so the raw '..' fails Python parsing.
+    }
     // Expand calculus with RAW (preprocessed) bodies, then convert `^` and map
     // functions exactly ONCE. Converting bodies recursively AND re-mapping the
     // whole string would double-prefix already-converted names (np.np.sin).
@@ -952,5 +1004,42 @@ mod tests {
             to_python("deriv(1e-3*x^2, x)"),
             "_deriv(lambda x: 0.001*x**2, globals().get(\"x\", 0.0))"
         );
+    }
+
+    // ---- Step 13b: range codegen + range-driven plots ----
+
+    #[test]
+    fn range_literal_codegen() {
+        assert_eq!(to_python("0..10"), "_range(0, 10)");
+        assert_eq!(to_python("0, 0.5..2"), "_range(0, 2, (0.5) - (0))");
+        assert_eq!(to_python("0..n"), "_range(0, n)");
+        assert_eq!(to_python("5..1"), "_range(5, 1)");
+        assert_eq!(to_python("0 m..2 m"), "_range(0*m, 2*m)");
+    }
+
+    #[test]
+    fn range_helper_in_header() {
+        let code = generate_python(&make_math_ws("a", "1"));
+        assert!(code.contains("def _range(a, b, step=None):"));
+        assert!(code.contains("range step must be non-zero"));
+        assert!(code.contains("range step does not reach the end"));
+        assert!(code.contains("range has too many points"));
+    }
+
+    #[test]
+    fn range_driven_plot_codegen() {
+        let mut ws = Worksheet::new("T");
+        let mut plot = crate::plot::PlotPane::default();
+        plot.var = "i".to_owned();
+        plot.expr = "i^2".to_owned();
+        ws.regions = vec![
+            Region::Math(Expression::new("i", "0..10")),
+            Region::Plot(plot),
+        ];
+        let code = generate_python(&ws);
+        assert!(code.contains("i = _range(0, 10)"));
+        assert!(!code.contains("i = np.linspace"));
+        assert!(code.contains("y = i**2"));
+        assert!(code.contains("plt.plot(i, y)"));
     }
 }
